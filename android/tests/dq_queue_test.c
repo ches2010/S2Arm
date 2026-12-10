@@ -24,6 +24,7 @@
 //   C8 暂存填充的代拷：a 代拷新票号时水位不越过还没拷完的旧票号、录制线程跳过被代拷的；b 与正在拷的录制线程抢同一笔只拷一次、等它拷完才返回；
 //      c 旁挂表复用前先代拷槽里没开始的；d 按票号等的老路径；e 两级回放关着就地拷；f 并发抢的压力（每笔恰好拷一次、返回时内容对）。
 //   C1b / C1c 同 C1，但录制线程用定时醒 + 按批叫（C1b 无清空噪声：积压只靠定时醒 / 过线 / 末尾清空取走）。
+//   C12 热字段分行与诊断计数：四组各占独立的缓存行，关诊断无计数、开诊断逐条计。
 // 任何一处卡住由看门狗在 TEST_TIMEOUT_S 秒后以退出码 3 收场（队列死锁不会让 CI 挂着）。
 // 带一个参数时只跑那一组（如 `dq_queue_test C6`），变异负控用它直奔被测的阶段。
 #ifndef _GNU_SOURCE
@@ -785,6 +786,42 @@ static void run_fill_steal_phase(void) {
     printf("  %-38s 代拷 %d 笔、撞上录制线程正在拷 %d 次、录制线程已拷完 %d 次（共 %d 笔，每笔恰好拷一次）\n", "C8 暂存填充代拷", n1, n2, n0, C8F_N);
 }
 
+static void run_hotpath_checks(void) {
+    phase("C12 热字段分行与诊断计数");
+#define LINE(field) ((uintptr_t)&(field) / 64u)
+    const uintptr_t config = LINE(g_dq_ring), producer = LINE(g_dq_pl);
+    const uintptr_t recorder = LINE(g_dq_rd), waiters = LINE(g_dq_sleeping);
+    CHECK(config != producer && config != recorder && config != waiters &&
+          producer != recorder && producer != waiters && recorder != waiters,
+          "C12a：配置、生产者、录制线程、等待者必须各占一行");
+    CHECK(LINE(g_dq_on) == config && LINE(g_dq_opt) == config && LINE(g_dq_stat) == config &&
+          LINE(g_dq_spin) == config && LINE(g_dq_poll_us) == config && LINE(g_dq_wake_bytes) == config,
+          "C12a：配置字段分散");
+    CHECK(LINE(g_dq_w) == producer && LINE(g_dq_rd_cached) == producer &&
+          LINE(g_dq_pub) == producer && LINE(g_dq_recs) == producer,
+          "C12a：生产者字段分散");
+    CHECK(LINE(g_dq_cur_op) == recorder && LINE(g_dq_draining) == waiters && LINE(g_dq_t0) == waiters,
+          "C12a：录制线程或等待者字段分散");
+#undef LINE
+
+    enum { DRAWS = 8 };
+    const int saved = atomic_load_explicit(&g_dq_stat, memory_order_relaxed);
+    uint64_t deltas[2];
+    for (int enabled = 0; enabled <= 1; enabled++) {
+        atomic_store_explicit(&g_dq_stat, enabled, memory_order_relaxed);
+        const uint64_t calls = __atomic_load_n(&g_dq_cnt[OP_vkCmdDraw], __ATOMIC_RELAXED);
+        const uint64_t records = nvn_vk_dbg_dq_recs();
+        for (int i = 0; i < DRAWS; i++) vkCmdDraw(cb_of(0), 3, 1, 0, 0);
+        vk_dq_drain();
+        deltas[enabled] = __atomic_load_n(&g_dq_cnt[OP_vkCmdDraw], __ATOMIC_RELAXED) - calls;
+        CHECK(nvn_vk_dbg_dq_recs() - records == DRAWS, "C12b：诊断档 %d 的入队条数不符", enabled);
+    }
+    atomic_store_explicit(&g_dq_stat, saved, memory_order_relaxed);
+    printf("  C12 诊断关/开调用计数：%llu/%llu（期望 0/%d）\n",
+           (unsigned long long)deltas[0], (unsigned long long)deltas[1], DRAWS);
+    CHECK(deltas[0] == 0 && deltas[1] == DRAWS, "C12b：诊断开关未按预期控制调用计数");
+}
+
 int main(int argc, char **argv) {
     const char *only = argc > 1 ? argv[1] : NULL;
 #define WANT(id) (!only || !strcmp(only, id))
@@ -811,6 +848,7 @@ int main(int argc, char **argv) {
     if (WANT("C1b")) { set_wait(0, 100, 4); run_seq_phase("C1b 多生产者序列（定时醒 + 按批叫，无清空噪声）", 4, 160000, 0, 0); set_wait(200, 0, 0); }
     if (WANT("C8")) run_fill_steal_phase();
     if (WANT("C1c")) { set_wait(0, 0, 16); run_seq_phase("C1c 多生产者序列（只按批叫 + 清空噪声）", 4, 160000, 1, 0); set_wait(200, 0, 0); }
+    if (WANT("C12")) run_hotpath_checks();
     CHECK(atomic_load(&g_red_logs) == 0, "队列自己报过 %d 次红", atomic_load(&g_red_logs));
     printf("dq_queue_test：%d 项检查，%d 项红（交给录制线程 %llu 条，直调 %llu 次；清空等超过 1 秒的自报 %d 次，只计数）\n", g_checks, g_bad, (unsigned long long)nvn_vk_dbg_dq_recs(), (unsigned long long)g_dq_direct, atomic_load(&g_drain_slow));
     return g_bad ? 1 : 0;
