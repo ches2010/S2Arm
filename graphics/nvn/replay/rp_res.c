@@ -103,7 +103,7 @@ static nvn_gpu_samp g_query_sampler;
 
 static pthread_mutex_t g_rmu = PTHREAD_MUTEX_INITIALIZER;
 static treg_t *g_treg; static int g_ntreg;
-// 登记表的无锁读（开关 nvk_treg_lockfree，缺省 0；rp_tex_snap_by_id）：写方（游戏线程登记 / 注销、扩容、收局）照旧持 g_rmu，
+// 登记表的无锁读（事实摘要常开；描述快照由 nvk_treg_lockfree 控制，缺省 0）：写方（游戏线程登记 / 注销、扩容、收局）照旧持 g_rmu，
 //   改快照字段（t / v / ok / has_v）与换表前后各把 g_treg_seq 加一（奇数 = 正在写）；快照字段与表指针、表长一律原子地写。
 //   读方不拿锁：读序号 → 逐字原子地拷快照 → 再读序号，两次相等且是偶数才算数，否则持锁重读。扩容换下的旧表不放，留到收局（g_treg_old），
 //   读方拿着旧表地址时读到的仍是那块内存，只会因序号变了而作废，不会读到已释放的内存。
@@ -3206,36 +3206,112 @@ static nvn_gpu_view view_by_id_decl(int id, uint8_t dtt, uint8_t dcls, int elem,
     return rp_view_for(&t, sample_view_rec(&t, &v, 1, &sv), c);
 }
 
-// 一组贴图槽的「编译事实」摘要：每槽取绑定贴图的有效格式、有效目标、深度（没登记的槽取「在不在池范围里」）。
-// 着色器来源拿它判断「这些槽对编译来说跟上次一样」，一次加锁看完一组，不必逐槽取快照。
-uint64_t rp_tex_fact_sig(const uint64_t *handles, int n, int tex_base, int tex_pool_n) {
-    uint64_t hsh = 1469598103934665603ull;
-    #define SIG_MIX(v) do { hsh ^= (uint64_t)(v); hsh *= 1099511628211ull; } while (0)
-    pthread_mutex_lock(&g_rmu);
-    for (int i = 0; i < n; i++) {
-        long id = handles[i] ? (long)(handles[i] & 0xFFFFF) : (long)tex_base;
-        if (id >= 0 && id < g_ntreg && g_treg[id].ok) { const treg_t *r = &g_treg[id];
-            SIG_MIX(1); SIG_MIX(r->has_v && r->v.set_format ? r->v.format : r->t.d.format); SIG_MIX(r->has_v && r->v.set_target ? r->v.target : r->t.d.target); SIG_MIX(r->t.d.depth);
-        } else { SIG_MIX(2); SIG_MIX(id >= tex_base && (uint64_t)(id - tex_base) < (uint64_t)tex_pool_n); }
+static int g_treg_lf = -1; static unsigned g_treg_lfk;
+uint64_t s2a_treg_lf_hits, s2a_treg_lf_retries;
+#ifdef S2A_TEST_TREG_MIDREAD
+// 宿主用例在读到一半时插一次登记、注销或扩容，确定性验证序号变化后的重读。
+void (*s2a_test_treg_midread)(int id);
+void (*s2a_test_treg_table_midread)(void);
+#endif
+static int treg_lockfree_enabled(void) {
+    int enabled = __atomic_load_n(&g_treg_lf, __ATOMIC_RELAXED);
+    const unsigned tick = __atomic_load_n(&g_treg_lfk, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_treg_lfk, tick + 1, __ATOMIC_RELAXED);
+    if (enabled < 0 || !(tick & 255)) {
+        enabled = nvn_plat_flag("nvk_treg_lockfree", 0) != 0;
+        __atomic_store_n(&g_treg_lf, enabled, __ATOMIC_RELAXED);
     }
-    pthread_mutex_unlock(&g_rmu);
-    #undef SIG_MIX
-    return hsh;
+    return enabled;
+}
+static void treg_lf_note(uint64_t *counter) {
+    __atomic_store_n(counter, __atomic_load_n(counter, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
 }
 
-// 贴图号 → 登记时的贴图描述快照（着色器编译事实用；不建图）。1 = 有
-static int g_treg_lf = -1; static unsigned g_treg_lfk;
-uint64_t s2a_treg_lf_hits, s2a_treg_lf_retries;   // 读数 / 用例：无锁读成了几次、序号变了退回持锁几次
+// 指针和容量分别写。先核对它们来自同一代才能索引，避免拿新容量索引旧表。
+static int treg_read_table(uint64_t seq, const treg_t **table, int *count) {
+    if (seq & 1) return 0;
+    *table = __atomic_load_n(&g_treg, __ATOMIC_RELAXED);
 #ifdef S2A_TEST_TREG_MIDREAD
-// 宿主单测：无锁读拷快照拷到一半时回调一次，用例在这一刻插入写方动作（同号重登记 / 扩容换表），让「写到一半被读」「旧表被放」确定地发生，
-//   负对照不靠两线程碰运气撞时机（12-07：门禁机满载时两线程撞不上，负对照 3 次都没变红，先红后绿放行过 4 次）
-void (*s2a_test_treg_midread)(int id);
+    if (s2a_test_treg_table_midread) s2a_test_treg_table_midread();
 #endif
+    *count = __atomic_load_n(&g_ntreg, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_treg_seq, __ATOMIC_RELAXED) == seq;
+}
+
+// 与 treg_put 用同一批对齐的 32 位原子字；view 的位域和 16 位格式从本地副本取。
+_Static_assert(sizeof(int) == 4 && offsetof(treg_t, t.d.format) % 4 == 0 && offsetof(treg_t, t.d.target) % 4 == 0 &&
+               offsetof(treg_t, t.d.depth) % 4 == 0 && offsetof(view_t, format) + sizeof(uint16_t) <= 8 &&
+               offsetof(view_t, target) + sizeof(uint8_t) <= 8, "贴图事实必须落在对应的快照字内");
+static uint64_t treg_fact_hash(const treg_t *table, int count, const uint64_t *handles, int n,
+                               int tex_base, int tex_pool_n, int lockfree) {
+    uint64_t hsh = UINT64_C(1469598103934665603);
+#define SIG_MIX(v) do { hsh ^= (uint64_t)(v); hsh *= UINT64_C(1099511628211); } while (0)
+#define FACT_WORD(field) __atomic_load_n(words + offsetof(treg_t, field) / 4, __ATOMIC_RELAXED)
+    for (int i = 0; i < n; i++) {
+        const long id = handles[i] ? (long)(handles[i] & 0xFFFFF) : (long)tex_base;
+        const treg_t *r = table && id >= 0 && id < count ? &table[id] : NULL;
+        if (r && __atomic_load_n(&r->ok, __ATOMIC_RELAXED)) {
+            const uint32_t *words = (const uint32_t *)(const void *)r;
+            view_t v = {0};
+            if (__atomic_load_n(&r->has_v, __ATOMIC_RELAXED)) {
+                const uint32_t view_words[] = {FACT_WORD(v),
+                    __atomic_load_n(words + offsetof(treg_t, v) / 4 + 1, __ATOMIC_RELAXED)};
+                memcpy(&v, view_words, sizeof view_words);
+            }
+            SIG_MIX(1);
+            SIG_MIX(v.set_format ? (int)v.format : (int32_t)FACT_WORD(t.d.format));
+            SIG_MIX(v.set_target ? (int)v.target : (int32_t)FACT_WORD(t.d.target));
+            SIG_MIX(FACT_WORD(t.d.depth));
+        } else {
+            SIG_MIX(2);
+            SIG_MIX(id >= tex_base && (uint64_t)(id - tex_base) < (uint64_t)tex_pool_n);
+        }
+#ifdef S2A_TEST_TREG_MIDREAD
+        if (lockfree && !i && r && s2a_test_treg_midread) s2a_test_treg_midread((int)id);
+#endif
+    }
+    (void)lockfree;
+#undef FACT_WORD
+#undef SIG_MIX
+    return hsh;
+}
+static int treg_fact_lockfree(const uint64_t *handles, int n, int tex_base, int tex_pool_n, uint64_t *result) {
+    const uint64_t seq = __atomic_load_n(&g_treg_seq, __ATOMIC_ACQUIRE);
+    const treg_t *table;
+    int count;
+    if (!treg_read_table(seq, &table, &count)) return 0;
+    const uint64_t h = treg_fact_hash(table, count, handles, n, tex_base, tex_pool_n, 1);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);   // 整组事实读完再确认同一代
+    if (__atomic_load_n(&g_treg_seq, __ATOMIC_RELAXED) != seq) return 0;
+    *result = h;
+    return 1;
+}
+
+// 一组贴图槽的编译事实只接受同一代。写入撞上任意槽时，持锁重读整组。
+uint64_t rp_tex_fact_sig(const uint64_t *handles, int n, int tex_base, int tex_pool_n) {
+    uint64_t h;
+    if (treg_fact_lockfree(handles, n, tex_base, tex_pool_n, &h)) {
+#ifdef S2A_TEST_TREG_MIDREAD
+        treg_lf_note(&s2a_treg_lf_hits);
+#endif
+        return h;
+    }
+#ifdef S2A_TEST_TREG_MIDREAD
+    treg_lf_note(&s2a_treg_lf_retries);
+#endif
+    pthread_mutex_lock(&g_rmu);
+    h = treg_fact_hash(g_treg, g_ntreg, handles, n, tex_base, tex_pool_n, 0);
+    pthread_mutex_unlock(&g_rmu);
+    return h;
+}
+
 // 无锁读：1 = 读到（ok 照登记表），0 = 没读成（序号变了或正在写），调用方持锁重读
 static int treg_snap_lockfree(int id, tex_t *t, view_t *v, int *has_v, int *ok) {
     const uint64_t s1 = __atomic_load_n(&g_treg_seq, __ATOMIC_ACQUIRE);
-    if (s1 & 1) return 0;
-    const treg_t *arr = __atomic_load_n(&g_treg, __ATOMIC_RELAXED); const int n = __atomic_load_n(&g_ntreg, __ATOMIC_RELAXED);
+    const treg_t *arr;
+    int n;
+    if (!treg_read_table(s1, &arr, &n)) return 0;
     treg_t tmp = {0}; uint8_t rok = 0, rhv = 0;   // 置零只为 gcc -Wmaybe-uninitialized：tmp 只在 rok 时读
     if (arr && id >= 0 && id < n) {
         const uint32_t *src = (const uint32_t *)(const void *)&arr[id]; uint32_t *dst = (uint32_t *)(void *)&tmp;
@@ -3261,10 +3337,9 @@ int rp_tex_snap_by_id(int id, tex_t *t, view_t *v, int *has_v) {
 #ifdef S2A_TEST_TREG_SCRUB
     s2a_treg_snap_calls++;
 #endif
-    if (g_treg_lf < 0 || !(++g_treg_lfk & 255)) g_treg_lf = nvn_plat_flag("nvk_treg_lockfree", 0) != 0;   // 每 256 次重读：局内可轮臂
-    if (g_treg_lf) {
-        if (treg_snap_lockfree(id, t, v, has_v, &ok)) { s2a_treg_lf_hits++; return ok; }
-        s2a_treg_lf_retries++;
+    if (treg_lockfree_enabled()) {
+        if (treg_snap_lockfree(id, t, v, has_v, &ok)) { treg_lf_note(&s2a_treg_lf_hits); return ok; }
+        treg_lf_note(&s2a_treg_lf_retries);
     }
     pthread_mutex_lock(&g_rmu);
     if (id >= 0 && id < g_ntreg && g_treg[id].ok) { if (t) *t = g_treg[id].t; if (v) *v = g_treg[id].v; if (has_v) *has_v = g_treg[id].has_v; ok = 1; }
