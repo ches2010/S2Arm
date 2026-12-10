@@ -11869,16 +11869,39 @@ extern uint64_t rp_gwp_seq_hits;
 extern void rp_gwp_seq_test_reset(void);
 extern int rp_draw_same_force;
 extern void rp_draw_same_stats(uint64_t took[5], uint64_t same[5], uint64_t *draws);
+extern void rp_buf_pool_gone(const void *mem);
+extern uint64_t rp_pool_mirror_epoch(const uint8_t *mem, uint64_t size);
 static uint64_t cbuf_probe_addr, cbuf_probe_key, cbuf_probe_id, cbuf_probe_hits;
 static int cbuf_probe_draw, cbuf_probe_case;
 static const uint8_t *cbuf_probe_overlay;
 static uint64_t cbuf_probe_queries[3];
 static int cbuf_probe_stage[3];
-enum { CBUF_PROBE_CLEAR, CBUF_PROBE_LAND, CBUF_PROBE_WRITE, CBUF_PROBE_POOL, CBUF_PROBE_SAME, CBUF_PROBE_UNPREPARED, CBUF_PROBE_ALIAS };
+enum { CBUF_PROBE_CLEAR, CBUF_PROBE_LAND, CBUF_PROBE_WRITE, CBUF_PROBE_POOL, CBUF_PROBE_SAME,
+       CBUF_PROBE_UNPREPARED, CBUF_PROBE_ALIAS, CBUF_PROBE_ALIAS_PUB, CBUF_PROBE_ALIAS_SAME };
 
 #ifdef S2A_TEST_CBUF_PQ
 extern int rp_test_cbuf_is_staged(nvn_gpu_cmd, int, unsigned, int, const p_bind_buf *);
+extern int rp_test_cbuf_prepared_clear(void);
+static int cbuf_probe_pub_seen;
+static void cbuf_probe_alias_published(void) {
+    cbuf_probe_pub_seen++;
+    CHECK(rp_buf_alias_seq() & 1);
+    CHECK(rp_alias_test_resolve(cbuf_probe_addr, 64) == cbuf_probe_addr);
+    const int stale = rp_test_cbuf_prepared_clear();
+    CHECK(!stale);
+    if (stale) puts("RED CBUF-alias-publishing");
+}
 #endif
+
+static void cbuf_probe_drop_alias(void) {
+    const uint64_t ep = rp_buf_epoch();
+    const uint64_t pool = rp_pool_mirror_epoch(NULL, 0);
+    const uint64_t seq = rp_buf_alias_seq();
+    // 只撤映射。物理池未建镜像，池登记也没改，两种旧代号都不动。
+    rp_buf_pool_gone(g_pmem + 3 * PG);
+    CHECK(rp_buf_epoch() == ep && rp_pool_mirror_epoch(NULL, 0) == pool);
+    CHECK(rp_buf_alias_seq() == seq + 2);
+}
 
 static void cbuf_probe_pass(void) {
     g_cbuf_observe_pass_begin = NULL;
@@ -11891,8 +11914,20 @@ static void cbuf_probe_pass(void) {
         CHECK(cbuf_probe_id != 0);
     } else if (cbuf_probe_case == CBUF_PROBE_POOL) {
         const uint64_t epoch = rp_buf_epoch();
+        const uint64_t alias_seq = rp_buf_alias_seq();
         nvn_be_pool_del(cbuf_probe_overlay);
         CHECK(rp_buf_epoch() == epoch);   // 只有池表代号变，仍必须拒绝旧的否定结果。
+        CHECK(rp_buf_alias_seq() == alias_seq);
+    } else if (cbuf_probe_case == CBUF_PROBE_ALIAS_PUB) {
+#ifdef S2A_TEST_CBUF_PQ
+        cbuf_probe_pub_seen = 0;
+        rp_alias_pub_hook = cbuf_probe_alias_published;
+#endif
+        cbuf_probe_drop_alias();
+#ifdef S2A_TEST_CBUF_PQ
+        rp_alias_pub_hook = NULL;
+        CHECK(cbuf_probe_pub_seen == 1);
+#endif
     }
 #ifdef S2A_TEST_CBUF_PQ
     else if (cbuf_probe_case == CBUF_PROBE_UNPREPARED) {
@@ -11924,6 +11959,8 @@ static void cbuf_probe_after_draw(void) {
     if (cbuf_probe_case == CBUF_PROBE_SAME && i == 1) {
         cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
         CHECK(cbuf_probe_id != 0);
+    } else if (cbuf_probe_case == CBUF_PROBE_ALIAS_SAME && i == 0) {
+        cbuf_probe_drop_alias();
     }
 }
 
@@ -11931,7 +11968,7 @@ static void t_cbuf_pending_reuse(void) {
     const int saved_same = rp_draw_same_force;
     const int saved_split = g_ubo_split_flag, saved_tracked = g_pg_tracked;
     g_ubo_split_flag = 0;
-    for (int arm = CBUF_PROBE_CLEAR; arm <= CBUF_PROBE_ALIAS; arm++) {
+    for (int arm = CBUF_PROBE_CLEAR; arm <= CBUF_PROBE_ALIAS_SAME; arm++) {
         pass_fresh();
         memset(g_pmem, 0, sizeof g_pmem);
         g_pg_tracked = 1;
@@ -11956,13 +11993,24 @@ static void t_cbuf_pending_reuse(void) {
             nvn_be_pool_add(cbuf_probe_overlay, 512);
             CHECK(!rp_buf_gpu_pending(cbuf_probe_addr, 64));
         }
-        if (arm == CBUF_PROBE_ALIAS) CHECK(rp_buf_alias_set(base + 2 * PG, 64, base + 3 * PG));
+        if (arm == CBUF_PROBE_SAME)
+            for (int i = 0; i < 100; i++) CHECK(rp_buf_alias_set(base + 4 * PG + 128 * (uint64_t)i, 64, base + 2 * PG));
+        if (arm >= CBUF_PROBE_ALIAS) {
+            nvn_be_pool_add(g_pmem + 3 * PG, PG);
+            if (arm != CBUF_PROBE_ALIAS) {
+                cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
+                CHECK(cbuf_probe_id != 0);   // 登记在未换算的地址。撤别名才看得到。
+            }
+            CHECK(rp_buf_alias_set(cbuf_probe_addr, 64, base + 3 * PG));
+            // 发布钩子检查被撤映射时，仍有另一段对应的快照可查。
+            CHECK(rp_buf_alias_set(base + 4 * PG, 64, base + 2 * PG));
+        }
         stream s = {0}; q_env(&s);
         g_fprog.nent[1] = 1;
         g_fprog.ent[1][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_UBO, .count = 1,
             .src_kind = NVN_RB_CBUF, .access = NVN_GPU_ACC_R};
         put_bind(&s, OP_BIND_UBO, 1, 0, cbuf_probe_addr, 64);
-        const int n = arm == CBUF_PROBE_SAME ? 3 : 1;
+        const int n = arm == CBUF_PROBE_SAME ? 3 : arm == CBUF_PROBE_ALIAS_SAME ? 2 : 1;
 #ifdef S2A_TEST_CBUF_PQ
         if (arm == CBUF_PROBE_UNPREPARED) {
             g_fprog.nent[1] = 2;   // SUPPORT 留下真正未查询的项。
@@ -11976,7 +12024,7 @@ static void t_cbuf_pending_reuse(void) {
             q_draw(&s);
         }
         end(&s);
-        rp_draw_same_force = arm == CBUF_PROBE_SAME;
+        rp_draw_same_force = arm == CBUF_PROBE_SAME || arm == CBUF_PROBE_ALIAS_SAME;
         uint64_t same_before[5], same_after[5];
         rp_draw_same_stats(same_before, (uint64_t[5]){0}, &(uint64_t){0});
         cbuf_probe_hits = rp_gwp_seq_hits;
@@ -11987,13 +12035,13 @@ static void t_cbuf_pending_reuse(void) {
         g_cbuf_observe_pass_begin = NULL;
         rp_draw_same_stats(same_after, (uint64_t[5]){0}, &(uint64_t){0});
         CHECK(cbuf_probe_draw == n);
-        const int expect_missed = arm == CBUF_PROBE_WRITE || arm == CBUF_PROBE_POOL;
-        const uint64_t first = arm == CBUF_PROBE_LAND || arm == CBUF_PROBE_ALIAS || expect_missed ? 2 : 1;
+        const int expect_missed = arm == CBUF_PROBE_WRITE || arm == CBUF_PROBE_POOL || arm == CBUF_PROBE_ALIAS_PUB;
+        const uint64_t first = arm == CBUF_PROBE_LAND || expect_missed ? 2 : 1;
         printf("CBUF arm=%d first queries=%llu expected=%llu staged=%d\n", arm,
                (unsigned long long)cbuf_probe_queries[0], (unsigned long long)first, cbuf_probe_stage[0]);
         CHECK(cbuf_probe_queries[0] == first && cbuf_probe_stage[0] == 1);
         if (arm == CBUF_PROBE_CLEAR && cbuf_probe_queries[0] != 1) puts("RED CBUF-clear-repeat");
-        if (arm == CBUF_PROBE_ALIAS && cbuf_probe_queries[0] != 2) puts("RED CBUF-alias");
+        if (arm == CBUF_PROBE_ALIAS && cbuf_probe_queries[0] != 1) puts("RED CBUF-alias-steady");
         if (arm == CBUF_PROBE_LAND) {
             if (cbuf_probe_queries[0] != 2 || cbuf_probe_stage[0] != 1) puts("RED CBUF-land");
             const nvn_gpu_binding *b = &g_fb[1][0];
@@ -12003,6 +12051,7 @@ static void t_cbuf_pending_reuse(void) {
         CHECK(missed == expect_missed);
         if (arm == CBUF_PROBE_POOL && (missed != 1 || cbuf_probe_queries[0] != 2)) puts("RED CBUF-pool-after-prepare");
         if (arm == CBUF_PROBE_WRITE && (missed != 1 || cbuf_probe_queries[0] != 2)) puts("RED CBUF-write-after-prepare");
+        if (arm == CBUF_PROBE_ALIAS_PUB && (missed != 1 || cbuf_probe_queries[0] != 2)) puts("RED CBUF-alias-after-prepare");
         if (arm == CBUF_PROBE_SAME) {
             printf("CBUF same: reused=%llu queries=%llu/%llu/%llu staged=%d/%d/%d\n",
                    (unsigned long long)(same_after[2] - same_before[2]),
@@ -12012,6 +12061,13 @@ static void t_cbuf_pending_reuse(void) {
             CHECK(cbuf_probe_queries[1] == 0 && cbuf_probe_stage[1]);
             CHECK(cbuf_probe_queries[2] == 2 && !cbuf_probe_stage[2]);
             if (cbuf_probe_queries[2] != 2 || cbuf_probe_stage[2]) puts("RED CBUF-same-write");
+        } else if (arm == CBUF_PROBE_ALIAS_SAME) {
+            printf("CBUF alias changed between draws: reused=%llu queries=%llu/%llu staged=%d/%d\n",
+                   (unsigned long long)(same_after[2] - same_before[2]), (unsigned long long)cbuf_probe_queries[0],
+                   (unsigned long long)cbuf_probe_queries[1], cbuf_probe_stage[0], cbuf_probe_stage[1]);
+            const int stale = same_after[2] != same_before[2] || cbuf_probe_queries[1] != 2 || cbuf_probe_stage[1];
+            CHECK(!stale);
+            if (stale) puts("RED CBUF-alias-same-list");
         }
         if (cbuf_probe_id) rp_buf_gpu_write_land(cbuf_probe_key, cbuf_probe_id, 0);
         rp_buf_gpu_write_land(dummy_key, dummy, 0);

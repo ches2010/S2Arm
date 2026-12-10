@@ -17,6 +17,7 @@ OUT = ROOT / 'build/cbuf-prep-mutations'
 OUT.mkdir(parents=True, exist_ok=True)
 CC = os.environ.get('CC', 'cc')
 DRAW = 'graphics/nvn/replay/rp_draw.c'
+SAME = 'graphics/nvn/replay/rp_draw_same.inc'
 
 PREP = 'if (rp_buf_resolve(c, ub->addr, len, &mb, &mo)) { g_ub_buf[st][i] = mb; g_ub_off[st][i] = mo; g_ub_ok[st][i] = 1; }'
 # 图形阶段「只用准备阶段给的镜像、不在通道内现场解析」的限定（#2380 起在 cbuf_mirror 里；带上下一行注释，这行在文件里不唯一）
@@ -48,10 +49,18 @@ reuse_mutations = [
     ('不核池表代号',
      ' && rp_pool_mirror_epoch && prep->pool == rp_pool_mirror_epoch(NULL, 0)', '', 'RED CBUF-pool-after-prepare'),
     ('把没查过的槽当成无待写回', 'g_ub_pq[st][entry] != 1', 'g_ub_pq[st][entry] == 2', 'RED CBUF-unknown'),
-    ('不核虚拟池别名', 'if (!g_ub_alias_free || rp_buf_has_aliases()) return 0;', '', 'RED CBUF-alias'),
+    ('有活跃别名就放弃复用', ' && cbuf_alias_unchanged();', ' && !rp_buf_has_aliases() && cbuf_alias_unchanged();', 'RED CBUF-alias-steady'),
+    ('不核同笔绑定的别名发布序号', ' && cbuf_alias_unchanged();', ';', 'RED CBUF-alias-after-prepare'),
     ('没有本笔图形准备也读准备表',
      'if (prepared && cbuf_prepared_clear(st, entry)) return CBUF_STAGED;',
      'if (cbuf_prepared_clear(st, entry)) return CBUF_STAGED;', 'RED CBUF-without-graphics-prepare'),
+]
+same_mutations = [
+    ('发布完成才作废，发布中的旧序号仍可用',
+     'g_ub_alias_seq == rp_buf_alias_seq()', 'g_ub_alias_seq == (rp_buf_alias_seq() & ~UINT64_C(1))',
+     'RED CBUF-alias-publishing'),
+    ('跨笔准备不核别名发布', '          : s == SM_UB && !cbuf_alias_unchanged() ? SMW_MAP\n',
+     '', 'RED CBUF-alias-same-list'),
 ]
 
 others = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',
@@ -63,10 +72,12 @@ link = subprocess.run([sys.executable, str(ROOT / 'tools/weak_link_decl.py'), 'f
 objs = []
 
 
-def run(name, code, arg=None):
+def run(name, code, arg=None, same=None):
     d = OUT / name
     shutil.rmtree(d, ignore_errors=True); d.mkdir(parents=True)
     src = d / 'rp_draw.c'; src.write_text(code, encoding='utf-8')
+    if same is not None:
+        (d / 'rp_draw_same.inc').write_text(same, encoding='utf-8')
     o = d / 'rp_draw.o'
     subprocess.run([CC, *flags, *(['-Werror'] if name == 'positive' else ['-w']), '-c', str(src), '-o', str(o)], check=True, cwd=ROOT)
     exe = d / 't'
@@ -112,8 +123,15 @@ def main():
         if r.returncode != 1 or want not in r.stdout.splitlines():
             red_exit(f'{name}：没有命中 {want}', r)
         print(f'  {name}：已拦住（红在 {want}）', flush=True)
+    same = (ROOT / SAME).read_text(encoding='utf-8')
+    for i, (name, old, new, want) in enumerate(same_mutations):
+        assert same.count(old) == 1, (name, '变异锚点')
+        r = run(f'alias-m{i}', base, mode, same=same.replace(old, new))
+        if r.returncode != 1 or want not in r.stdout.splitlines():
+            red_exit(f'{name}：没有命中 {want}', r)
+        print(f'  {name}：已拦住（红在 {want}）', flush=True)
     print('【负对照结束】', flush=True)
-    print(f'PASS: 常量缓冲待写回复用共 {len(reuse_mutations)} 个变异体被指定断言拦住')
+    print(f'PASS: 常量缓冲待写回复用共 {len(reuse_mutations) + len(same_mutations)} 个变异体被指定断言拦住')
 
 
 main()

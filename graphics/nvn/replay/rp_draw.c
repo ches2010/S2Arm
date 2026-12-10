@@ -1515,16 +1515,14 @@ static uint8_t g_uboa_ok[RP_PROG_STAGES][RP_PROG_ENT_MAX];
 static const char *g_uboa_why[RP_PROG_STAGES][RP_PROG_ENT_MAX];
 // SM_UB 预解析的区间结论：0 = 未查，1 = 无待写回，2 = 有待写回。
 static uint8_t g_ub_pq[RP_PROG_STAGES][RP_PROG_ENT_MAX];
-static int g_ub_alias_free;
 static inline int cbuf_prepared_clear(int st, unsigned entry) {
     if ((unsigned)st >= RP_PROG_STAGES || entry >= RP_PROG_ENT_MAX || g_ub_pq[st][entry] != 1) return 0;
     // 同笔的 XFB / 可写存储绑定也能新增登记。沿用 SM_UB 开始时的两个代号，
     // 同时覆盖区间登记变化与池表重叠时的查找结果变化。
-    // 虚拟池别名在解析代号推进之后发布。准备和消费都须无活跃别名，
-    // 否则仍用实时查询选物理区间。
-    if (!g_ub_alias_free || rp_buf_has_aliases()) return 0;
+    // 虚拟池别名可在解析代号推进之后发布，另核发布序号。序号从准备前到这里
+    // 持续为同一个偶数，才说明这段期间查询用的是同一张别名表。
     const struct sm_env *prep = &g_sm_open[SM_UB];
-    return prep->ep == rp_buf_epoch() && rp_pool_mirror_epoch && prep->pool == rp_pool_mirror_epoch(NULL, 0);
+    return prep->ep == rp_buf_epoch() && rp_pool_mirror_epoch && prep->pool == rp_pool_mirror_epoch(NULL, 0) && cbuf_alias_unchanged();
 }
 
 enum cbuf_source { CBUF_STAGED, CBUF_MIRROR, CBUF_UNPREPARED, CBUF_UNBINDABLE };
@@ -1555,6 +1553,7 @@ static enum cbuf_source cbuf_mirror(nvn_gpu_cmd c, int st, unsigned entry, int p
     return CBUF_MIRROR;
 }
 #ifdef S2A_TEST_CBUF_PQ
+int rp_test_cbuf_prepared_clear(void) { return cbuf_prepared_clear(1, 0); }
 int rp_test_cbuf_is_staged(nvn_gpu_cmd c, int st, unsigned entry, int prepared, const p_bind_buf *ub) {
     nvn_gpu_binding binding;
     return cbuf_mirror(c, st, entry, prepared, ub, &binding) == CBUF_STAGED;
@@ -3022,7 +3021,6 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     uint8_t pq_was[RP_PROG_STAGES][RP_PROG_ENT_MAX], ok_was[RP_PROG_STAGES][RP_PROG_ENT_MAX]; if (su == 1 && g_sm_mode == 2) { memcpy(pq_was, g_ub_pq, sizeof pq_was); memcpy(ok_was, g_ub_ok, sizeof ok_was); }
     if (!sm_take(SM_UB, su)) {
     for (int st = 0; st < RP_PROG_STAGES; st++) { const size_t n = ent_n(g_prog, st); memset(g_ub_ok[st], 0, n); memset(g_ub_pq[st], 0, n); }
-    g_ub_alias_free = !rp_buf_has_aliases();
     same_open(SM_UB);
     for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
         const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];

@@ -186,6 +186,11 @@ static void shadow_free(struct shadow *s, int defer) { act_del(s); if (s->ngw) _
 static uint64_t g_buf_ep = 1;   // 解析结果的代号（rp_buf_epoch）：同一段地址解析出的 (缓冲, 偏移, 要不要同步) 可能变了就加一；改的人持 g_bmu
 static void ep_bump(void) { __atomic_add_fetch(&g_buf_ep, 1, __ATOMIC_RELEASE); }
 uint64_t rp_buf_epoch(void) { return __atomic_load_n(&g_buf_ep, __ATOMIC_ACQUIRE); }
+// 与解析代号分开：MapVirtual 先推解析代号，之后才发布别名。所有发布入口持 g_bmu，
+// 用同一次序包住副本交换、发布钩子和代际更新；奇数表示仍在发布。
+static uint64_t g_alias_seq;
+static void alias_seq_step(void) { __atomic_add_fetch(&g_alias_seq, 1, __ATOMIC_SEQ_CST); }
+uint64_t rp_buf_alias_seq(void) { return __atomic_load_n(&g_alias_seq, __ATOMIC_SEQ_CST); }
 static _Thread_local uint64_t g_tl_sync, g_tl_sync_at, g_tl_logev, g_tl_rebuild, g_tl_evin, g_tl_ev_a, g_tl_ev_b, g_tl_cur0, g_tl_cur1, g_tl_prev_ser, g_tl_prev_gap, g_tl_ev_ser; static _Thread_local int g_tl_sync_how;   // g_tl_ev_ser：这一轮读到事件的那几次读，读的时候日志序号最大是多少
 static uint64_t g_rdk;   // 读数：镜像日志被读的总次数（持 g_bmu 加）
 uint64_t nvn_dirty_log_serial(int *settled) __attribute__((weak));   // + 本线程从脏页日志读到的事件数 / 日志读失败重建次数   // 本线程真同步的次数 / 最近一次的游戏地址（比对档只认本线程：别的线程的同步不是这一笔的）
@@ -1108,8 +1113,12 @@ void rp_buf_pool_gone(const void *mem) {
     size_t kept = 0;
     for (size_t i = 0; i < alias_count; i++)
         if (aliases[i].pool != k) aliases[kept++] = aliases[i];
-    alias_count = kept;
-    alias_pub();
+    if (kept != alias_count) {
+        alias_count = kept;
+        alias_seq_step();
+        alias_pub();
+        alias_seq_step();
+    }
     struct shadow *s = nvn_hm_del(&g_shadow, &k);
 #ifdef S2A_GPU_LAND_TEST
     extern void rp_test_pool_gone(void);
@@ -1181,7 +1190,9 @@ void rp_buf_reset(void) {
     if (g_null_storage) nvn_gpu_buf_release(g_null_storage, NULL, NULL);
     g_null_storage = NULL;
     free(aliases); aliases = NULL; alias_count = alias_cap = 0;
+    alias_seq_step();
     alias_pub_reset();
+    alias_seq_step();
     free(g_act); g_act = NULL; g_nact = g_cact = g_act_all = 0;
     actr_pub();
     free(g_shadow.slots); nvn_hm_init(&g_shadow, 8); g_mirror_cur = 0;

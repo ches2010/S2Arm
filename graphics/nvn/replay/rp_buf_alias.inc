@@ -218,7 +218,9 @@ int rp_buf_alias_set(uint64_t at, uint64_t len, uint64_t phys) {
         struct buf_alias a = {at, end, phys, (uintptr_t)pool};
         alias_dirty(&a, at, end);
     }
+    alias_seq_step();
     alias_pub();
+    alias_seq_step();
     pthread_mutex_unlock(&g_bmu);
     return 1;
 }
