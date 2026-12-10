@@ -13,6 +13,7 @@ mkdir -p "$out/shaders"
 [ -f "$repo/build/c883-ndk/vulkan/vulkan_core.h" ] || { echo 'NDK 29 headers missing' >&2; exit 2; }
 glslc=${GLSLC:-glslc}
 "$glslc" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/feedback_image.frag" -o "$out/shaders/feedback_image.frag.spv"
+"$glslc" --target-env=vulkan1.1 -DFEEDBACK_MIXED "$repo/android/tests/vk/shaders/feedback_image.frag" -o "$out/shaders/feedback_image_mixed.frag.spv"
 "$glslc" --target-env=vulkan1.1 "$repo/android/native/nvn/blit_shaders/fullscreen.vert" -o "$out/shaders/fullscreen.vert.spv"
 inc=()
 for d in android/tests/vkhost build/c883-ndk graphics/nvn graphics/nvn/replay graphics/nvn/gfx/nvn graphics/nvn/gfx/nvn/include android/native android/native/nvn android/native/direct runtime/include; do inc+=(-I "$repo/$d"); done
@@ -27,7 +28,8 @@ build() {   # build <输出> <源文件…>（改坏项那两份把 backend_vulk
 build "$out/test" "${src[@]}"
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 # 同 feedback-core：同步校验 + 着色器访问启发式一起开，只加载 validation 层不够
-export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+unset VK_LAYER_ENABLES
+export VK_LAYER_VALIDATE_SYNC=1
 cat > "$out/vk_layer_settings.txt" <<'SETTINGS'
 khronos_validation.validate_sync = true
 khronos_validation.syncval_shader_accesses_heuristic = true
@@ -40,10 +42,22 @@ for dq in 0 1; do
     timeout 120 "$out/test" "$out/shaders" "$dq" 2>&1 | tee "$out/dq$dq.log"
     rc=${PIPESTATUS[0]}
     set -e
-    if [ "$rc" -ne 0 ] || grep -qE 'Validation Error|VUID-' "$out/dq$dq.log" ||
+    if [ "$rc" -ne 0 ] || grep -qE 'Validation (Error|Warning)|VUID-|SYNC-HAZARD-' "$out/dq$dq.log" ||
        ! grep -q 'feedback-image cases=1 failures=0' "$out/dq$dq.log" ||
        ! grep -q "feedback-image dq=$dq skips=2 commit-bad=0 wait-bad=0 fence-failed-bad=0 done-bad=0 count-bad=0 pixel-bad=0 guard-bad=0" "$out/dq$dq.log"; then
         echo "【红】feedback-image DQ=$dq rc=$rc 或校验报错 / 读数不符" >&2; failed=1
+    fi
+done
+for dq in 0 1; do
+    log="$out/dq$dq-mixed.log"
+    rc=0
+    timeout 120 "$out/test" "$out/shaders" "$dq" --mixed > "$log" 2>&1 || rc=$?
+    cat "$log"
+    if [ "$rc" -ne 0 ] || grep -qE 'Validation (Error|Warning)|VUID-|SYNC-HAZARD-' "$log" ||
+       ! grep -Fxq 'feedback-image mixed: rollback-bad=0' "$log" ||
+       ! grep -Fxq 'feedback-image cases=1 failures=0' "$log"; then
+        echo "【红】feedback-image mixed DQ=$dq rc=$rc 或校验报错 / 读数不符" >&2
+        failed=1
     fi
 done
 # 改坏项：同一份夹具，只改后端这一处（复制一份 backend_vulkan.c / backend_vulkan_feedback.inc 到 ${mut}，include 先找本目录）。
@@ -54,12 +68,12 @@ mutate() {   # mutate <改坏项名>：把「具名跳过 + return 0」这两行
 import pathlib, sys
 src, dst, kind = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
 s = src.read_text()
-anchor = '        nvn_unimpl("draw", "graphics_image_feedback_overlap", NULL);\n        return 0;\n'
+anchor = '                    nvn_unimpl("draw", "graphics_image_feedback_overlap", NULL);\n                    return 0;\n'
 if s.count(anchor) != 1:
     raise SystemExit('feedback-image 改坏项锚点变了')
 new = {
-    'sticky': '        set_sticky(c, NVN_GPU_E_UNSUPPORTED, "feedback storage image writes cannot use a sampled snapshot");\n        return 0;\n',
-    'noskip': '        nvn_unimpl("draw", "graphics_image_feedback_overlap", NULL);\n',
+    'sticky': '                    set_sticky(c, NVN_GPU_E_UNSUPPORTED, "feedback storage image writes cannot use a sampled snapshot");\n                    return 0;\n',
+    'noskip': '                    nvn_unimpl("draw", "graphics_image_feedback_overlap", NULL);\n',
 }[kind]
 dst.write_text(s.replace(anchor, new))
 PYMUT

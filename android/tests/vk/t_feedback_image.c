@@ -14,6 +14,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+void *nvn_gpu_vk_test_fb_alloc(void);
+void nvn_gpu_vk_test_fb_free(void *p);
+void nvn_gpu_vk_test_fb_stats(uint64_t *calls, uint64_t *reuse, uint32_t *free_n);
+void nvn_vk_fbpool_stat(uint64_t out[5]);
+
 static nvn_gpu_err err;
 static int dq_mode;
 static volatile uint32_t done_status = 99;
@@ -52,10 +57,14 @@ static nvn_gpu_shader shader(const char *dir, const char *name, nvn_gpu_stage st
     free(data);
     return h;
 }
-static void begin_pass(nvn_gpu_cmd c, nvn_gpu_view view, int load) {
+static void begin_pass(nvn_gpu_cmd c, nvn_gpu_view view, nvn_gpu_view second, int load) {
     nvn_gpu_pass_desc p = {0};
     p.ncolor = 1; p.color[0].view = view; p.color[0].load = load; p.color[0].store = NVN_GPU_STORE_STORE;
     p.color[0].clear.f[0] = .25f; p.color[0].clear.f[3] = 1;
+    if (second) {
+        p.ncolor = 2;
+        p.color[1] = (nvn_gpu_att){.view=second, .load=NVN_GPU_LOAD_LOAD, .store=NVN_GPU_STORE_STORE};
+    }
     p.w = p.h = 4; p.layers = 1;
     nvn_gpu_pass_begin(c, &p);
 }
@@ -66,7 +75,8 @@ static unsigned px_bad(const unsigned char *img, unsigned x, unsigned y, unsigne
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3) return 2;
+    const int mixed = argc == 4 && !strcmp(argv[3], "--mixed");
+    if (argc != 3 && !mixed) return 2;
     setvbuf(stdout, NULL, _IOLBF, 0);
     dq_mode = atoi(argv[2]);
     REQUIRE(dq_mode == 0 || dq_mode == 1);
@@ -79,27 +89,41 @@ int main(int argc, char **argv) {
     GPU(nvn_gpu_open(&od, &err));
     printf("feedback-image begin dq=%d\n", dq_mode);
 
-    nvn_gpu_layout_ent ent = {0};
-    ent.cls = NVN_GPU_RES_IMAGE; ent.access = NVN_GPU_ACC_R | NVN_GPU_ACC_W; ent.count = 1; ent.stages = 1u << NVN_GPU_SH_FS;
+    nvn_gpu_layout_ent ents[] = {
+        {.cls=NVN_GPU_RES_IMAGE, .access=NVN_GPU_ACC_R | NVN_GPU_ACC_W, .count=1, .stages=1u << NVN_GPU_SH_FS},
+        {.cls=NVN_GPU_RES_TEX_SAMP, .access=NVN_GPU_ACC_R, .count=1, .stages=1u << NVN_GPU_SH_FS, .binding=1},
+    };
     nvn_gpu_layout layout = {0};
-    layout.ent = &ent; layout.nent = 1;
+    layout.ent = ents; layout.nent = mixed ? 2 : 1;
     nvn_gpu_shader vs = shader(argv[1], "fullscreen.vert", NVN_GPU_SH_VS, NULL);
-    nvn_gpu_shader fs = shader(argv[1], "feedback_image.frag", NVN_GPU_SH_FS, &layout);
+    nvn_gpu_shader fs = shader(argv[1], mixed ? "feedback_image_mixed.frag" : "feedback_image.frag", NVN_GPU_SH_FS, &layout);
     nvn_gpu_pipe_desc pd = {0};
     pd.poly.mode = NVN_POLYGON_MODE_FILL; pd.color.logic_op = 3; pd.prim = 4; pd.samples = 1; pd.chmask.mask = 15;
     pd.st[NVN_GPU_SH_VS].sh = vs; pd.st[NVN_GPU_SH_FS].sh = fs; pd.cfmt[0] = NVN_FORMAT_RGBA8;
+    if (mixed) { pd.cfmt[1] = NVN_FORMAT_RGBA8; pd.chmask.mask = 255; }
     nvn_gpu_pipe pipe = NULL;
     GPU(nvn_gpu_pipe_get(&pd, NVN_GPU_PIPE_SYNC, &pipe, &err));
 
     // A：本通道的颜色附件，同时能当存储图像；B：只当存储图像用的另一张图（通道外先清成同一个初值）
-    nvn_gpu_tex img[2] = {0};
-    nvn_gpu_view view[2] = {0};
+    // 混合用例追加附件 C：先绑定会与 C 重叠的采样器，再绑定 A（拒绝）或 B（接受）的存储图像。
+    nvn_gpu_tex img[3] = {0};
+    nvn_gpu_view view[3] = {0};
+    const unsigned nimages = mixed ? 3 : 2;
     nvn_gpu_tex_desc td = {0};
     td.d.target = NVN_TEXTURE_TARGET_2D; td.d.format = NVN_FORMAT_RGBA8; td.d.width = td.d.height = 4; td.d.depth = td.d.levels = 1;
     td.usage = NVN_GPU_TEX_RENDER | NVN_GPU_TEX_STORAGE | NVN_GPU_TEX_SAMPLED;
-    for (unsigned i = 0; i < 2; i++) {
+    for (unsigned i = 0; i < nimages; i++) {
         GPU(nvn_gpu_tex_create(&td, &img[i], &err));
         GPU(nvn_gpu_view_create(img[i], NULL, &view[i], &err));
+    }
+    nvn_gpu_samp sampler = NULL;
+    if (mixed) {
+        samp_par sp = {0};
+        GPU(nvn_gpu_samp_create(&sp, &sampler, &err));
+        // 两个真实空闲节点。拒绝时应归还其中借用的节点，且不创建 Vulkan 快照资源。
+        void *nodes[2] = {nvn_gpu_vk_test_fb_alloc(), nvn_gpu_vk_test_fb_alloc()};
+        REQUIRE(nodes[0] && nodes[1]);
+        for (unsigned i = 0; i < 2; i++) nvn_gpu_vk_test_fb_free(nodes[i]);
     }
     unsigned char sentinel[136];
     memset(sentinel, 0xa5, sizeof sentinel);
@@ -108,26 +132,39 @@ int main(int argc, char **argv) {
 
     nvn_gpu_cmd cmd = NULL;
     GPU(nvn_gpu_cmd_begin(NULL, &cmd, &err));
-    for (unsigned i = 0; i < 2; i++) { begin_pass(cmd, view[i], NVN_GPU_LOAD_CLEAR); nvn_gpu_pass_end(cmd); }
-    begin_pass(cmd, view[0], NVN_GPU_LOAD_LOAD);
+    for (unsigned i = 0; i < nimages; i++) { begin_pass(cmd, view[i], NULL, NVN_GPU_LOAD_CLEAR); nvn_gpu_pass_end(cmd); }
+    begin_pass(cmd, view[0], mixed ? view[2] : NULL, NVN_GPU_LOAD_LOAD);
     nvn_gpu_set_pipe(cmd, pipe);
     nvn_gpu_draw_args a = {0};
     a.prim = 4; a.count = 3; a.instances = 1;
+    unsigned rollback_bad = 0;
     for (unsigned col = 0; col < 4; col++) {
         nvn_gpu_dyn dyn = {0};
         dyn.nvp = 1; dyn.vp[0][2] = dyn.vp[0][3] = 4; dyn.vp[0][5] = 1;
         dyn.has_sc = 1; dyn.sc[0] = (int32_t)col; dyn.sc[2] = 1; dyn.sc[3] = 4;
         nvn_gpu_set_dyn(cmd, &dyn);
-        nvn_gpu_binding b = {0};
-        b.cls = NVN_GPU_RES_IMAGE; b.u.view = view[col & 1 ? 1 : 0];   // 偶数列：附件 A 自己；奇数列：另一张图 B
-        nvn_gpu_bind(cmd, NVN_GPU_SH_FS, &b, 1);
-        nvn_gpu_draw(cmd, &a);
+        const nvn_gpu_binding image = {.cls=NVN_GPU_RES_IMAGE, .u.view=view[col & 1 ? 1 : 0]};
+        const nvn_gpu_binding binds[] = {{.ent=1, .cls=NVN_GPU_RES_TEX_SAMP, .u.ts={view[2], sampler}}, image};
+        nvn_gpu_bind(cmd, NVN_GPU_SH_FS, mixed ? binds : &image, mixed ? 2 : 1);
+        if (mixed && !(col & 1)) {
+            uint32_t nodes_before, nodes_after;
+            uint64_t before[5], after[5];
+            nvn_gpu_vk_test_fb_stats(NULL, NULL, &nodes_before);
+            nvn_vk_fbpool_stat(before);
+            nvn_gpu_draw(cmd, &a);
+            nvn_vk_fbpool_stat(after);
+            nvn_gpu_vk_test_fb_stats(NULL, NULL, &nodes_after);
+            rollback_bad += nodes_before != nodes_after || memcmp(before, after, sizeof before) != 0;
+        } else nvn_gpu_draw(cmd, &a);
     }
     nvn_gpu_pass_end(cmd);
     nvn_gpu_copy_tex_buf(cmd, img[0], 0, 0, NULL, rb, 0, 16, 64);
     nvn_gpu_copy_tex_buf(cmd, img[1], 0, 0, NULL, rb, 64, 16, 64);
-    nvn_gpu_view_release(view[0]); nvn_gpu_view_release(view[1]);
-    nvn_gpu_tex_release(img[0]); nvn_gpu_tex_release(img[1]);
+    for (unsigned i = 0; i < nimages; i++) {
+        nvn_gpu_view_release(view[i]);
+        nvn_gpu_tex_release(img[i]);
+    }
+    if (sampler) nvn_gpu_samp_release(sampler);
 
     // 提交 / 等待不用 GPU() 包：时间线失败时要走到下面的读数，不能在这里直接退出
     nvn_gpu_rc rc_commit = nvn_gpu_cmd_commit(cmd, 1, on_done, NULL, &err);
@@ -147,9 +184,10 @@ int main(int argc, char **argv) {
         }
     unsigned guard_bad = 0;
     for (unsigned i = 128; i < sizeof sentinel; i++) if (px[i] != 0xa5) guard_bad++;   // 越界哨兵不动
-    const unsigned failures = commit_bad + wait_bad + fenced_bad + done_bad + count_bad + pixel_bad + guard_bad;
+    const unsigned failures = commit_bad + wait_bad + fenced_bad + done_bad + count_bad + pixel_bad + guard_bad + rollback_bad;
     printf("feedback-image dq=%d skips=%llu commit-bad=%u wait-bad=%u fence-failed-bad=%u done-bad=%u count-bad=%u pixel-bad=%u guard-bad=%u\n",
            dq_mode, (unsigned long long)skips, commit_bad, wait_bad, fenced_bad, done_bad, count_bad, pixel_bad, guard_bad);
+    if (mixed) printf("feedback-image mixed: rollback-bad=%u\n", rollback_bad);
     nvn_gpu_buf_release(rb, NULL, NULL);
     nvn_gpu_shader_release(vs); nvn_gpu_shader_release(fs);
     GPU(nvn_gpu_close(5000000000ull, &err));

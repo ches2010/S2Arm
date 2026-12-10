@@ -18,6 +18,23 @@ static int feedback_attached(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *v) 
     for (uint32_t i = 0; i < d->ncolor && i < 8; i++) if (feedback_overlap(v, d->color[i].view, c->pass_layers)) return 1;
     return feedback_overlap(v, d->depth.view, c->pass_layers) || feedback_overlap(v, d->stencil.view, c->pass_layers);
 }
+static inline uint64_t fb_img_bloom(uint64_t img) {
+    const uint64_t h = img * 0x9E3779B97F4A7C15ull;
+    return (1ull << (h >> 58)) | (1ull << ((h >> 52) & 63u));
+}
+static inline void feedback_add_attachment(const struct nvn_gpu_view_s *v, uint64_t imgs[10],
+                                           uint32_t *n, uint64_t *bloom) {
+    const uint64_t img = v && v->tex ? (uint64_t)(uintptr_t)v->tex->image : 0;
+    if (!img) return;
+    for (uint32_t i = 0; i < *n; i++) if (imgs[i] == img) return;
+    imgs[(*n)++] = img;
+    *bloom |= fb_img_bloom(img);
+}
+static inline int feedback_maybe_attached(uint64_t att_bloom, const struct nvn_gpu_view_s *v) {
+    if (!v || !v->tex || !v->tex->image) return 0;
+    const uint64_t bits = fb_img_bloom((uint64_t)(uintptr_t)v->tex->image);
+    return (att_bloom & bits) == bits;
+}
 // 采用实际建管线的写状态，不把「本笔没有产生像素」猜成只读。
 // 深度模板两面共享一个物理附件；任一面可能写，都不能用 NONE 豁免另一面。
 static uint16_t feedback_writes(struct nvn_gpu_cmd_s *c) {
@@ -37,6 +54,10 @@ static uint16_t feedback_writes(struct nvn_gpu_cmd_s *c) {
                       vk_stencil_op(p->ds.zpass_b) != VK_STENCIL_OP_KEEP))) writes |= 1u << 8;
     }
     return writes;
+}
+enum { FB_WRITES_UNSET = 1u << 15 };   // 写掩码只用低 9 位
+static inline void feedback_writes_once(struct nvn_gpu_cmd_s *c, uint16_t *writes) {
+    if (*writes == FB_WRITES_UNSET) *writes = feedback_writes(c);
 }
 // from_pool = 1：这个视图来自整池数组（NVN_RB_TEXP，整张贴图池一个绑定），不是着色器声明过的某个具体绑定。
 //   整池数组只表示「可能被按运行时下标采样到」：池里登记着本通道正在画的那张图（几乎每张渲染目标都在池里），不等于这一笔会读它。
@@ -78,6 +99,7 @@ static int feedback_read_enabled(int copy_on) {
 
 static int feedback_add(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *v, uint32_t set,
                         uint16_t writes, uint16_t *read_mask, int from_pool, int *skipped) {
+    if (!v || !v->tex) return 1;
     uint16_t attached = 0;
     const nvn_gpu_pass_desc *d = &c->pass_desc;
     for (uint32_t i = 0; i < d->ncolor && i < 8; i++)
@@ -100,7 +122,7 @@ static int feedback_add(struct nvn_gpu_cmd_s *c, struct nvn_gpu_view_s *v, uint3
     }
     if (skip_copy) return 1;
     struct feedback_copy *f = feedback_alloc();
-    if (!f) { set_sticky(c, NVN_GPU_E_OOM, "feedback snapshot list allocation failed"); return 0; }
+    if (!f) return 0;
     f->source = v; f->next = c->feedback; c->feedback = f;
     f->sets = 1u << set;
     c->feedback_sets |= f->sets;
@@ -341,47 +363,60 @@ static int feedback_restart(struct nvn_gpu_cmd_s *c, uint16_t read_mask, int cop
     if (cont_ok && rc_is(c->sticky, NVN_GPU_OK)) occl_spare_begin(c, occ, &cont);   // 新通道里接着数
     return rc_is(c->sticky, NVN_GPU_OK);
 }
-// 这一笔绑着的存储图像（图形阶段）与本通道的某个附件是同一张图的同一段子资源？只看当前管线布局认得的绑定，口径同 feedback_prepare 的主循环。
-// 一笔绘制表达不了这种读写：存储写进采样快照等于丢掉，直接用原图则存储访问与附件写的先后没有定义。放在主循环之前单独扫一遍：
-// 命中就在动任何快照链表之前整笔跳过，同一段里后面的笔接着用没被动过的状态。
-static int feedback_image_overlap(struct nvn_gpu_cmd_s *c) {
-    for (int st = 0; st < 5; st++)
-        for (uint32_t i = 0; i < c->nbinds[st]; i++) {
-            const nvn_gpu_binding *b = &c->binds[st][i].b;
-            if (b->cls != NVN_GPU_RES_IMAGE || b->ent >= c->pipe->stage_nent[st]) continue;
-            if (c->pipe->stage_ents[st][b->ent].cls != b->cls) continue;
-            if (feedback_attached(c, b->u.view)) return 1;
-        }
-    return 0;
+// 这些条目刚入链，还没有拷图、借用视图或录 DQ 命令。只摘本笔前缀，段内旧条目留到原来的退休点。
+static void feedback_discard_draw(struct nvn_gpu_cmd_s *c) {
+    struct feedback_copy *first = c->feedback;
+    if (first == c->feedback_stop) return;
+    struct feedback_copy *last = first;
+    while (last->next != c->feedback_stop) last = last->next;
+    last->next = NULL;
+    c->feedback = c->feedback_stop;
+    c->feedback_sets = 0;
+    feedback_free_list(first);
 }
+
 static int feedback_prepare(struct nvn_gpu_cmd_s *c, int compute) {
     c->feedback_stop = c->feedback;
     c->feedback_sets = 0;
     if (compute || !c->feedback_on || !c->in_pass) return 1;
-    // 图形阶段的存储图像与附件重叠：具名跳过这一笔并计数（同 graphics_image_unresolved 一类），不设粘性错误——粘性错误会让整段提交失败、
-    // 时间线进终态，而这里只是这一笔画不了；同一段里后面的笔照常画。真正支持这种重叠（附件与存储写共用 GENERAL 加同步，
-    // 或反馈环布局）另立卡（#999）。
-    if (feedback_image_overlap(c)) {
-        nvn_unimpl("draw", "graphics_image_feedback_overlap", NULL);
-        return 0;
-    }
-    uint16_t writes = feedback_writes(c);
-    // 每笔由实际采样集合重建：不再采样（包括没有描述符组）就退出 NONE。
-    // 不遗留旧槽位的只读状态，避免另一附件别名到同一范围并开始写时漏恢复。唯一例外是深度模板（bit8）：
-    // 它是独立的一个物理附件、写判定两面都算进 writes，本笔不写也不采样时留在只读态（nvk_fb_read_keep_ds）。
-    uint16_t read_mask = 0;
-    int pool_skipped = 0;   // 这一笔里整池数组与写着的附件重叠而免拷的视图有没有（读数）
+
+    uint64_t att_imgs[10], att_bloom = 0;
+    uint32_t n_att_imgs = 0;
+    const nvn_gpu_pass_desc *d = &c->pass_desc;
+    for (uint32_t i = 0; i < d->ncolor && i < 8; i++)
+        feedback_add_attachment(d->color[i].view, att_imgs, &n_att_imgs, &att_bloom);
+    feedback_add_attachment(d->depth.view, att_imgs, &n_att_imgs, &att_bloom);
+    feedback_add_attachment(d->stencil.view, att_imgs, &n_att_imgs, &att_bloom);
+
+    uint16_t writes = FB_WRITES_UNSET, read_mask = 0;
+    int pool_skipped = 0;
+    if (!n_att_imgs) goto ready;
+    int alloc_failed = 0;
     for (int st = 0; st < 5; st++) {
-        for (uint32_t i = 0; i < c->nbinds[st]; i++) {
+        const uint32_t sn = c->pipe->stage_nent[st], nb = c->nbinds[st];
+        if (!sn || !nb) continue;
+        for (uint32_t i = 0; i < nb; i++) {
             const nvn_gpu_binding *b = &c->binds[st][i].b;
-            if (b->ent >= c->pipe->stage_nent[st]) continue;
+            if (b->cls != NVN_GPU_RES_TEX_SAMP && b->cls != NVN_GPU_RES_TEX && b->cls != NVN_GPU_RES_IMAGE) continue;
+            if (b->ent >= sn) continue;
             const nvn_gpu_layout_ent *e = &c->pipe->stage_ents[st][b->ent];
             if (e->cls != b->cls) continue;
-            struct nvn_gpu_view_s *v = b->cls == NVN_GPU_RES_TEX_SAMP ? b->u.ts.view :
-                (b->cls == NVN_GPU_RES_TEX || b->cls == NVN_GPU_RES_IMAGE) ? b->u.view : NULL;
-            if (b->cls != NVN_GPU_RES_IMAGE && !feedback_add(c, v, e->set, writes, &read_mask, 0, &pool_skipped)) return 0;
+            struct nvn_gpu_view_s *v = b->cls == NVN_GPU_RES_TEX_SAMP ? b->u.ts.view : b->u.view;
+            if (!feedback_maybe_attached(att_bloom, v)) continue;
+            if (b->cls == NVN_GPU_RES_IMAGE) {
+                // 存储图像重叠只跳本笔（#999）。即使前面取节点失败，也沿用先判重叠再报 OOM 的顺序。
+                if (feedback_attached(c, v)) {
+                    feedback_discard_draw(c);
+                    nvn_unimpl("draw", "graphics_image_feedback_overlap", NULL);
+                    return 0;
+                }
+            } else if (!alloc_failed) {
+                feedback_writes_once(c, &writes);
+                if (!feedback_add(c, v, e->set, writes, &read_mask, 0, &pool_skipped)) alloc_failed = 1;
+            }
         }
     }
+    if (alloc_failed) goto oom;
     // 整池不会因可写附件单独拍快照，但显式绑定已拍的同一个视图也会替换池里的对应项。
     if (c->pool_active) for (int st = 0; st < 5; st++) {
         for (uint32_t i = 0; i < c->pipe->stage_nent[st] && i < 64; i++) {
@@ -389,28 +424,26 @@ static int feedback_prepare(struct nvn_gpu_cmd_s *c, int compute) {
             if (!t || t->kind != NVN_GPU_POOL_IMAGE) continue;
             const uint32_t set = c->pipe->stage_ents[st][i].set;
             if (!t->ikey) {   // 没有按图索引的表：逐项扫
-                for (uint32_t j = 0; j <= t->count; j++)
-                    if (!feedback_add(c, t->objects[j], set, writes, &read_mask, 1, &pool_skipped)) return 0;
+                for (uint32_t j = 0; j <= t->count; j++) {
+                    struct nvn_gpu_view_s *v = t->objects[j];
+                    if (!feedback_maybe_attached(att_bloom, v)) continue;
+                    feedback_writes_once(c, &writes);
+                    if (!feedback_add(c, v, set, writes, &read_mask, 1, &pool_skipped)) goto oom;
+                }
                 continue;
             }
-            // 有索引：只看和本通道附件同一张图的视图（附件至多 9 个，深度与模板常同图，查过的图不重复查）
-            const nvn_gpu_pass_desc *d = &c->pass_desc;
-            struct nvn_gpu_view_s *att[10]; uint32_t na = 0;
-            for (uint32_t k = 0; k < d->ncolor && k < 8; k++) if (d->color[k].view) att[na++] = d->color[k].view;
-            if (d->depth.view) att[na++] = d->depth.view;
-            if (d->stencil.view) att[na++] = d->stencil.view;
-            for (uint32_t k = 0; k < na; k++) {
-                const uint64_t img = att[k]->tex ? (uint64_t)(uintptr_t)att[k]->tex->image : 0;
-                uint32_t q = 0; while (q < k && !(att[q]->tex && (uint64_t)(uintptr_t)att[q]->tex->image == img)) q++;
-                if (!img || q < k) continue;
-                for (uint32_t j = pool_img_first(t, img); j != UINT32_MAX; j = t->unext[j])
-                    if (!feedback_add(c, t->uviews[j], set, writes, &read_mask, 1, &pool_skipped)) return 0;
-            }
+            for (uint32_t k = 0; k < n_att_imgs; k++)
+                for (uint32_t j = pool_img_first(t, att_imgs[k]); j != UINT32_MAX; j = t->unext[j]) {
+                    feedback_writes_once(c, &writes);
+                    if (!feedback_add(c, t->uviews[j], set, writes, &read_mask, 1, &pool_skipped)) goto oom;
+                }
         }
     }
+ready:
     if (pool_skipped && g_draw_tm) __atomic_fetch_add(&g_feedback_stats[3], 1, __ATOMIC_RELAXED);
     if (read_mask && g_draw_tm) __atomic_fetch_add(&g_feedback_stats[0], 1, __ATOMIC_RELAXED);
-    {   // 本笔不碰深度模板：留在只读通道里，免一次拆通道（见 nvn_vk_pass_dep.h nvk_fb_read_keep_ds）
+    {   // 每笔重建只读集合。仅深度模板允许在本笔不采样且不写时留在只读通道。
+        if (c->feedback_read_mask & NVK_FB_READ_DS) feedback_writes_once(c, &writes);
         const uint16_t kept = nvk_fb_read_keep_ds(c->feedback_read_mask, read_mask, writes);
         if (kept != read_mask && g_draw_tm) __atomic_fetch_add(&g_feedback_stats[4], 1, __ATOMIC_RELAXED);
         read_mask = kept;
@@ -425,4 +458,7 @@ static int feedback_prepare(struct nvn_gpu_cmd_s *c, int compute) {
         return 1;
     }
     return feedback_restart(c, read_mask, 1);
+oom:
+    set_sticky(c, NVN_GPU_E_OOM, "feedback snapshot list allocation failed");
+    return 0;
 }
