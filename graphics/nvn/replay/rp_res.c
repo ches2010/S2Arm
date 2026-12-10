@@ -198,6 +198,8 @@ static uint64_t g_memo_gen;   // 取视图备忘（nvk_view_memo）的额外作�
 enum { REV_N = 4096 };
 static uint32_t g_rev_id[REV_N], g_rev_ser[REV_N], g_rev_uid[REV_N], g_rev_all, g_rev_any;   // rev_any：任一格变过就加一（取的过程中有没有变）
 static void rev_bump(uint32_t *t, uint64_t k) { __atomic_fetch_add(&t[k & (REV_N - 1)], 1, __ATOMIC_SEQ_CST); __atomic_fetch_add(&g_rev_any, 1, __ATOMIC_SEQ_CST); }
+static uint32_t g_rev_samp[REV_N];
+static void rev_samp(int sid) { __atomic_fetch_add(&g_rev_samp[(uint32_t)sid & (REV_N - 1)], 1, __ATOMIC_SEQ_CST); }
 static void rev_id(int id) { if (id >= 0) rev_bump(g_rev_id, (uint32_t)id); }
 static void rev_ser(uint64_t serial) { rev_bump(g_rev_ser, serial); }
 static void rev_uid(uint64_t uid) { rev_bump(g_rev_uid, uid); }
@@ -767,17 +769,24 @@ void nvn_be_reg_samp(int id, const samp_par *p) {
         memset(nr + g_nsreg, 0, (size_t)(n - g_nsreg) * sizeof *nr); g_sreg = nr; g_nsreg = n; }
     sreg_t *r = &g_sreg[id];
     if (!r->ok || memcmp(&r->p, p, sizeof *p)) g_reg_changes++;
+    const samp_par prev = r->p;
+    const uint8_t was_ok = r->ok;
+    r->p = *p; r->ok = 1;
+    // 先作废再读钉住深度：无锁窗口若在读到零之后才打开，必须看见新代号。
+    rev_samp(id);
+    pool_change_locked(__atomic_add_fetch(&g_treg_gen, 1, __ATOMIC_SEQ_CST), NVN_GPU_POOL_SAMPLER, id, 1);
     nvn_gpu_samp *old_s[2] = {&r->s, &r->sn};
     for (int k = 0; k < 2; k++) if (*old_s[k]) {
         if (PIN_DEPTH()) {
             struct pinned_samp *pin = malloc(sizeof *pin);
-            if (!pin) { nvn_unimpl("gpu", "sampler_pin_allocation", p); pthread_mutex_unlock(&g_rmu); return; }
+            if (!pin) {
+                r->p = prev; r->ok = was_ok;
+                nvn_unimpl("gpu", "sampler_pin_allocation", p); pthread_mutex_unlock(&g_rmu); return;
+            }
             pin->samp = *old_s[k]; pin->next = g_pinned_samps; g_pinned_samps = pin; __atomic_add_fetch(&g_pin_pend, 1, __ATOMIC_SEQ_CST);
         } else nvn_gpu_samp_release(*old_s[k]);
         *old_s[k] = NULL;
     }
-    r->p = *p; r->ok = 1;
-    pool_change_locked(__atomic_add_fetch(&g_treg_gen, 1, __ATOMIC_RELEASE), NVN_GPU_POOL_SAMPLER, id, 1);
     pthread_mutex_unlock(&g_rmu);
 }
 
@@ -2975,14 +2984,16 @@ static nvn_gpu_view view_by_id_decl_raw(int id, uint8_t dtt, uint8_t dcls, int e
 // 弱链接[replay]：nvn_dirty_log_serial
 uint64_t nvn_dirty_log_serial(int *settled) __attribute__((weak));
 static uint64_t vt_lser(int *settled) { *settled = 1; return nvn_dirty_log_serial ? nvn_dirty_log_serial(settled) : 0; }   // 缺页时先追加日志、后推代际：只比写代号会在空窗里说「没变」
-static _Thread_local struct { int on, bad, cpu, n, lbusy; int slot[64]; uint64_t dnow, dmap, seg, lser; } g_vt;
-void rp_view_track_begin(void) { g_vt.on = 1; g_vt.bad = g_vt.cpu = g_vt.n = 0; { int st; g_vt.lser = vt_lser(&st); g_vt.lbusy = !st; } g_vt.dnow = nvn_dirty_now(); g_vt.dmap = nvn_dirty_mapping_generation(); g_vt.seg = rp_seg_serial(); }
+static _Thread_local struct { int on, bad, cpu, n, lbusy, samp_seen; int slot[64]; uint64_t dnow, dmap, seg, lser, samp_gen; } g_vt;
+void rp_view_track_begin(void) { g_vt.on = 1; g_vt.bad = g_vt.cpu = g_vt.n = g_vt.samp_seen = 0; { int st; g_vt.lser = vt_lser(&st); g_vt.lbusy = !st; } g_vt.dnow = nvn_dirty_now(); g_vt.dmap = nvn_dirty_mapping_generation(); g_vt.seg = rp_seg_serial(); }
 static void vt_view(int slot, int cpu) { if (!g_vt.on) return; g_vt.cpu |= cpu; if (slot < 0) return; if (g_vt.n == 64) { g_vt.bad = 1; return; } g_vt.slot[g_vt.n++] = slot; }
 static void vt_bad(void) { if (g_vt.on) g_vt.bad = 1; }
 void rp_view_track_note(int cpu) { vt_view(-1, cpu); }   // 登记视图（不在 g_vf 表里，同备忘命中登记视图时的 slot = -1）
 int rp_view_track_end(struct rp_view_track *out) {   // 返回 1 = 这一段可以给下一笔沿用
     g_vt.on = 0; out->ok = 0; if (g_vt.bad) return 0;
     out->stamp = vm_stamp_now(); if (!out->stamp || rp_rs_on() || (g_vt.cpu && g_vt.lbusy)) return 0;   // CPU 内容：取之前有日志事件写到一半，这一轮的核对不作数
+    // 取过窄作废的采样器后若登记又变了，不能给旧句柄记成这一笔结束时的新代号。
+    if (g_vt.samp_seen && g_vt.samp_gen != g_vm_key[0]) return 0;
     out->cpu = g_vt.cpu; out->lser = g_vt.lser; out->dnow = g_vt.dnow; out->dmap = g_vt.dmap; out->seg = g_vt.seg; out->n = g_vt.n; memcpy(out->slot, g_vt.slot, (size_t)g_vt.n * sizeof out->slot[0]); out->ok = 1;
     return 1;
 }
@@ -3308,11 +3319,24 @@ static int samp_linear(const samp_par *p) {
 }
 // 采样器配上这张贴图：贴图的有效格式不能线性过滤（G710 的 RGBA16 UNORM、Adreno 830 的 D32S8 等）而采样器要线性过滤 / 级间插值 / 各向异性时，
 // 照常绑是未定义行为。改用同参数的最近点采样器（级间也取最近、关各向异性），按格式具名记 tex / filter_unsupported_fmt_0x..。整数格式本来就走最近点，不管。
-// 采样器备忘（同取视图备忘一个开关）：同一组（采样器号、贴图号）在登记表没变的这段时间里取到的一定是同一个采样器。
+// 采样器备忘（同取视图备忘一个开关）：窄作废时只认采样器槽、贴图号的有效格式和全表代号。
 //   只在钉住窗口里用：别的线程这时重登记采样器，旧的会挂到窗口结束才放（nvn_be_reg_samp），交出去的一定活着。
 //   只记「照原样交出」的结果；建不出来、要换最近点采样器的不记（后者每次要具名计数）。
 enum { SM_N = 256 };
-static _Thread_local struct { int sid, tid; uint64_t stamp; nvn_gpu_samp s; } g_sm[SM_N];
+struct samp_rev { uint32_t rall, rsamp, rid; };
+struct samp_memo { int sid, tid; uint64_t stamp; nvn_gpu_samp s; struct samp_rev rev; uint8_t nar; };
+static _Thread_local struct samp_memo g_sm[SM_N];
+
+static struct samp_rev samp_rev_now(int sid, int tid) {
+    return (struct samp_rev){
+        __atomic_load_n(&g_rev_all, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&g_rev_samp[(uint32_t)sid & (REV_N - 1)], __ATOMIC_ACQUIRE),
+        tid < 0 ? 0 : __atomic_load_n(&g_rev_id[(uint32_t)tid & (REV_N - 1)], __ATOMIC_ACQUIRE),
+    };
+}
+static int samp_rev_eq(struct samp_rev a, struct samp_rev b) {
+    return a.rall == b.rall && a.rsamp == b.rsamp && a.rid == b.rid;
+}
 static nvn_gpu_samp samp_for_tex_raw(int sid, int tid, int *plain) {
 #ifdef S2A_TEST_TREG_SCRUB
     rp_test_scalar_lookup(1);   // 按号取采样器的真取用点（鸿蒙把它并进一次持锁，不再经 rp_samp_by_id）
@@ -3348,17 +3372,52 @@ static nvn_gpu_samp samp_for_tex_raw(int sid, int tid, int *plain) {
     pthread_mutex_unlock(&g_rmu);
     return out;
 }
-static int view_memo_on(void); static uint64_t vm_stamp_now(void);
+static nvn_gpu_samp samp_memo_narrow(struct samp_memo *e, int sid, int tid, int mode) {
+    int plain;
+    if (g_vt.on && !g_vt.samp_seen) {
+        g_vt.samp_gen = rp_tex_reg_gen();
+        g_vt.samp_seen = 1;
+    }
+    const struct samp_rev rev = samp_rev_now(sid, tid);
+    if (e->s && e->sid == sid && e->tid == tid && e->nar && samp_rev_eq(e->rev, rev)) {
+        if (mode != 2) return e->s;
+        vt_bad();
+        nvn_gpu_samp raw = samp_for_tex_raw(sid, tid, &plain);
+        if (samp_rev_eq(rev, samp_rev_now(sid, tid))) {
+            atomic_fetch_add_explicit(&g_vr_chk, 1, memory_order_relaxed);
+            if (raw != e->s && atomic_fetch_add(&g_vr_bad, 1) < 8) {
+                char b[160];
+                snprintf(b, sizeof b, "【红】取采样器沿用：采样器 %d 贴图 %d，沿用值与原路取到的不同", sid, tid);
+                nvn_plat_log(NVN_PLAT_LOG_RED, "tex", b);
+            }
+        }
+        return raw;
+    }
+    nvn_gpu_samp s = samp_for_tex_raw(sid, tid, &plain);
+    // 原路取用期间登记可能变化。只记凭据仍有效且可原样交出的句柄。
+    if (s && plain && samp_rev_eq(rev, samp_rev_now(sid, tid)))
+        *e = (struct samp_memo){.sid = sid, .tid = tid, .s = s, .rev = rev, .nar = 1};
+    else vt_bad();
+    return s;
+}
+
 nvn_gpu_samp rp_samp_for_tex(int sid, int tid) {
     int plain;
-    const uint64_t st = view_memo_on() ? vm_stamp_now() : 0;   // 0 = 备忘关，或不在钉住窗口里
-    if (!st) { vt_bad(); return samp_for_tex_raw(sid, tid, &plain); }
+    if (!view_memo_on() || !__atomic_load_n(&g_pin_depth, __ATOMIC_ACQUIRE)) {
+        vt_bad();
+        return samp_for_tex_raw(sid, tid, &plain);
+    }
     const uint32_t k = ((uint32_t)sid * 2654435761u ^ (uint32_t)tid * 40503u) % SM_N;
-    if (g_sm[k].s && g_sm[k].stamp == st && g_sm[k].sid == sid && g_sm[k].tid == tid) return g_sm[k].s;
+    const int mode = view_reuse_mode();
+    struct samp_memo *e = &g_sm[k];
+    if (mode) return samp_memo_narrow(e, sid, tid, mode);
+    const uint64_t st = vm_stamp_now();
+    if (!st) { vt_bad(); return samp_for_tex_raw(sid, tid, &plain); }
+    if (e->s && e->stamp == st && e->sid == sid && e->tid == tid) return e->s;
     nvn_gpu_samp s = samp_for_tex_raw(sid, tid, &plain);
     // 取的过程中登记表动了：这一次的结果按新代号记不可靠，不记
     if (!(s && plain && vm_stamp_now() == st)) vt_bad();
-    if (s && plain && vm_stamp_now() == st) { g_sm[k].sid = sid; g_sm[k].tid = tid; g_sm[k].stamp = st; g_sm[k].s = s; }
+    if (s && plain && vm_stamp_now() == st) *e = (struct samp_memo){.sid = sid, .tid = tid, .stamp = st, .s = s};
     return s;
 }
 
