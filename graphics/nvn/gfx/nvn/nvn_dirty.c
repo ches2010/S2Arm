@@ -105,10 +105,22 @@ static retired_arrays *g_retired_arrays;   // g_slot_mu; never read by the signa
 static dirty_log *g_all_logs;            // g_slot_mu
 static size_t g_log_bytes;               // g_slot_mu
 static uint64_t g_log_ident;             // g_slot_mu；每次登记一条新日志加一（槽位复用后旧游标对不上）
-// 日志事件序号（进程内单调，不随会话重置回退）：ser 在 log_append 入口加一，pub 在槽的 seq 发布后加一。
+// 日志事件序号（进程内单调，不随会话重置回退）：追加和作废都先加 ser，发布后再加 pub。
 //   缺页路径先追加日志、后推页写代号；回放用 (ser, pub) 判断「有没有事件正写到一半」，关掉这段空窗。
 //   只增不减；多个日志共用同一对计数（回放只拿它当「任何池可能变了」的保守信号）。
 static _Atomic uint64_t g_log_ser, g_log_pub;
+// 和 log_append 共用计数：不带事件的作废也必须使此前已核对的日志游标失效。
+static inline void log_inval_begin(void) {
+    (void)atomic_fetch_add_explicit(&g_log_ser, 1, memory_order_acq_rel);
+#ifdef S2A_TEST_DIRTY_LOG
+    void nvn_dirty_test_log_inval_mid(void) __attribute__((weak));
+    if (nvn_dirty_test_log_inval_mid) nvn_dirty_test_log_inval_mid();
+#endif
+}
+static inline void log_inval_end(void) {
+    (void)atomic_fetch_add_explicit(&g_log_pub, 1, memory_order_release);
+}
+
 enum { LOG_BYTES_LIMIT = 64 * 1024 * 1024, LOG_CAP_MIN = 64, LOG_CAP_MAX = 16384 };
 
 // ---- find_span 的有序索引（#1133；取代 #974 的线程内备忘）----
@@ -202,6 +214,13 @@ static _Atomic uint64_t g_mp_calls, g_mp_pages, g_mp_ticks;
 static _Atomic uint32_t g_chunk_pages = 0;
 // 未恢复的 mprotect 失败才永久置位，之后所有查询走保守路径。
 static _Atomic int g_track_unreliable;
+// 信号路径也会作废：与追加一样只用无锁原子操作。
+static void tracking_mark_unreliable(void) {
+    log_inval_begin();
+    atomic_store_explicit(&g_track_unreliable, 1, memory_order_release);
+    log_inval_end();
+}
+
 // 局部解防返回 ENOMEM 后可能已有页可写。退还认领前开始保守查询，
 // 直到整段重试结束。多个重试可并发，分别进出。
 static _Atomic unsigned g_local_fault_unprotects;
@@ -279,6 +298,7 @@ static _Atomic int g_busy_red;
 void nvn_dirty_reset_session(void) {
     pthread_mutex_lock(&g_slot_mu);
     table_write_begin();
+    log_inval_begin();
     span_reset();
     for (int b = 0; b < NBLK; b++) {
         range_t *r = atomic_exchange(&g_blk[b], NULL);
@@ -294,6 +314,8 @@ void nvn_dirty_reset_session(void) {
     g_log_bytes = 0; g_log_enabled = 0;
     atomic_store(&g_nr, 0); atomic_store(&g_live, 0); atomic_store(&g_live_peak, 0);
     atomic_store(&g_now, 1); atomic_store(&g_overflow_logged, 0); atomic_store(&g_busy_red, 0); atomic_store(&g_hooks_on, 0);
+    atomic_store_explicit(&g_track_unreliable, 0, memory_order_release);
+    log_inval_end();
     table_write_end();
     pthread_mutex_unlock(&g_slot_mu);
 }
@@ -439,7 +461,7 @@ static int unprotect_span_pages(range_t *r, uintptr_t first, uintptr_t last, enu
         const int retry = cause == MP_FAULT && error == ENOMEM &&
                           (begin != r->base || end != r->end) && !atomic_load(&r->aliases);
         if (retry) atomic_fetch_add(&g_local_fault_unprotects, 1);
-        else atomic_store(&g_track_unreliable, 1);
+        else tracking_mark_unreliable();
         // 按认领前状态回退。跨 VMA 的 mprotect 可能已改过局部页，重试期间仍禁止读旧代际。
         for (uintptr_t k = first; k <= last; k++) {
             uint8_t st = atomic_load(&r->state[k]);
@@ -450,7 +472,7 @@ static int unprotect_span_pages(range_t *r, uintptr_t first, uintptr_t last, enu
         // 整段不再扩大。即使重试在认领时超时，也要在退出保守查询前置永久标记。
         if (!retry) return 0;
         int recovered = unprotect_span_pages(r, 0, ((r->end - r->base) >> g_shift) - 1, cause);
-        if (!recovered) atomic_store(&g_track_unreliable, 1);
+        if (!recovered) tracking_mark_unreliable();
         atomic_fetch_sub(&g_local_fault_unprotects, 1);
         return recovered;
     }
@@ -610,11 +632,12 @@ int nvn_dirty_replace_range(const void *mem, size_t size) {
         atomic_fetch_add(&g_mapping_gen, 1);
         return 1;
     }
+    log_inval_begin();
     uintptr_t np = (r->end - r->base) >> g_shift;
     // 换底后内容可能整体变了：把整段标记为“在新代际上写过”，这样任何换底前取的 stamp
     // 比较都会得到“脏”，缓存必须重新上传。归零会让人误判成“从没写过”（测试抓到的正是这点）。
     const uint64_t newg = atomic_fetch_add(&g_now, 1) + 1;
-    { dirty_log *lg = atomic_load_explicit(&r->log, memory_order_acquire); if (lg) atomic_store(&lg->bad, 1); }   // 换底不走解保护，日志里没有这次「整段变了」：作废
+    { dirty_log *lg = atomic_load_explicit(&r->log, memory_order_acquire); if (lg) atomic_store_explicit(&lg->bad, 1, memory_order_release); }   // 换底不走解保护，日志里没有这次「整段变了」：作废
     for (uintptr_t k = 0; k < np; k++) { atomic_store(&r->state[k], PG_NONE); atomic_store(&r->gen[k], newg); }
     last_max(r, newg);
     atomic_fetch_add(&g_mapping_gen, 1);
@@ -625,11 +648,12 @@ int nvn_dirty_replace_range(const void *mem, size_t size) {
         if (mp(r->base + (first << g_shift), (last - first + 1) << g_shift, PROT_READ, MP_REARM) == 0) {
             for (uintptr_t j = first; j <= last; j++) atomic_store(&r->state[j], PG_PROT);
         } else {
-            atomic_store(&g_track_unreliable, 1);
+            tracking_mark_unreliable();
             break;
         }
         k = last + 1;
     }
+    log_inval_end();
     table_write_end();
     pthread_mutex_unlock(&g_slot_mu);
     return 1;
@@ -711,11 +735,12 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     for (int i = 0; i < n; i++) if (i != slot && live_at(i)) {
         range_t *other = rg(i);
         if (base >= other->end || other->base >= end) continue;
+        if (!r->aliases) log_inval_begin();
         r->aliases++;
         other->aliases++;
         dirty_log *ol = atomic_load(&other->log);
-        if (ol) atomic_store(&ol->bad, 1);
-        if (lg) atomic_store(&lg->bad, 1);
+        if (ol) atomic_store_explicit(&ol->bad, 1, memory_order_release);
+        if (lg) atomic_store_explicit(&lg->bad, 1, memory_order_release);
     }
     r->base = base; r->end = end; r->mem = (uintptr_t)mem; r->state = state; r->gen = gen; atomic_store(&r->last, 0);   // every gen is 0 here (calloc / memset above)
     atomic_store_explicit(&r->log, lg, memory_order_release);
@@ -724,6 +749,7 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     else atomic_store(&r->fault_mask, 3u);   // 没有旧池能解保护这个范围。
     atomic_store_explicit(&r->live, 1, memory_order_release);
     span_insert(base, end, (uint32_t)slot);
+    if (r->aliases) log_inval_end();
     table_write_end();
     pthread_mutex_unlock(&g_slot_mu);
 }
@@ -734,6 +760,7 @@ void nvn_dirty_remove_range(const void *mem) {
     range_t *r = NULL; int n = atomic_load(&g_nr), slot = -1;
     for (int i = 0; i < n && !r; i++) if (live_at(i) && rg(i)->mem == (uintptr_t)mem) { r = rg(i); slot = i; }   // Match by the pool's exact start: an adjacent pool sharing a page may have the same rounded base
     if (r) {
+        log_inval_begin();
         prep_write_walk(r->base, r->end, fault_phase_bit(atomic_load(&g_fault_walks)));
         publish_fault_slot(r, 0);   // 旧缺页和旧写准备全部退出后才可复用槽。
         atomic_store_explicit(&r->live, 0, memory_order_release);
@@ -743,6 +770,7 @@ void nvn_dirty_remove_range(const void *mem) {
             range_t *other = rg(i);
             if (r->base < other->end && other->base < r->end) other->aliases--;
         }
+        log_inval_end();
     }
     table_write_end();
     pthread_mutex_unlock(&g_slot_mu);
@@ -771,7 +799,7 @@ void nvn_dirty_protect(const void *addr, size_t len) {
                 for (uintptr_t k = run; k < i; k++) atomic_store(&r->state[k], PG_PROT);
             } else {
                 for (uintptr_t k = run; k < i; k++) atomic_store(&r->state[k], PG_NONE);
-                atomic_store(&g_track_unreliable, 1);
+                tracking_mark_unreliable();
             }
             open = 0;
         }
@@ -852,19 +880,20 @@ int nvn_dirty_log_read(const void *span, uint64_t ident, uint64_t *cursor, void 
     *cursor = next;
     return 1;
 }
-// 日志事件序号：返回最新「已开始」的事件号；*settled = 1 表示没有事件正在写（ser == pub 的同一快照）。
+// 日志序号：返回最新「已开始」的号；*settled = 1 表示追加和作废全部已发布（ser == pub 的同一快照）。
 //   读法 ser → pub → ser 双读：两次 ser 相等才信这次快照。若读 pub 期间有 append 开始 / 结束，ser 会变，重读；
-//   若某个 append 在两次 ser 之间完成，pub 可能已经变而 ser 没变，此时 ser == pub 说明它已经完整发布（槽的 seq 已 release），
-//   否则 ser != pub，settled = 0。这样绝不会在 append 中途看到 ser == pub。
+//   pub 的 release 自增都在状态发布之后，acquire 读到相同计数的 release sequence，之前的事件和作废对读者都可见。
+//   ser != pub 表示仍有追加或作废未完成。
 //   必须信号安全：只有原子读写，不取锁、不分配。
 uint64_t nvn_dirty_log_serial(int *settled) {
+    if (!settled) return atomic_load_explicit(&g_log_ser, memory_order_acquire);
     uint64_t s1, pub, s2;
     do {
         s1 = atomic_load_explicit(&g_log_ser, memory_order_acquire);
         pub = atomic_load_explicit(&g_log_pub, memory_order_acquire);
         s2 = atomic_load_explicit(&g_log_ser, memory_order_acquire);
     } while (s1 != s2);
-    if (settled) *settled = pub == s2;
+    *settled = pub == s2;
     return s2;
 }
 int nvn_dirty_page_armed(const void *span, const void *addr) {

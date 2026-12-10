@@ -55,6 +55,7 @@ struct mirror_exact { uint64_t sub; unsigned n; struct byte_range ranges[EXACT_R
 struct buf_limbo { struct buf_limbo *next; nvn_gpu_buf buf; };
 struct mirror { nvn_gpu_buf buf; struct buf_limbo *lnode; /* 放 buf 时进待放链的节点：和 buf 同时备好，放出路径不分配 */ uint64_t *synced, *sub, *checked; uint64_t seen_map; uint8_t seen_ok, path; uint64_t use_sub, use_fence, prev_fence;
                 uint64_t *stale, *stale_sum; uint64_t log_cur, log_id, alias_sub; uint64_t rd_ser, rd_k;   // rd_*：读数（nvk_draw_same 比对档）：上次读这份镜像日志时的日志序号 / 第几次读
+                uint64_t rd_clean_ser; uint8_t rd_clean_ok;   // 成功读日志之前取到的已发布序号
                 struct read_set reads; struct mirror_exact *exact; };
 // 每个池最多两份镜像。平时只有第 0 份；游戏的 Finish 被放行、不等上一帧做完时（rp_exec.c nvn_be_finish_publish），每帧换一份用：
 // 上一帧的活显卡还在做，读的是另一份。两份各记各的页代号，换回来时自己把这两帧里变过的页补上。
@@ -223,6 +224,7 @@ static void log_event(void *user, uintptr_t a, uintptr_t b) {   // 事件 [a, b)
 }
 // 重建：先起游标（之后的写都会进日志），再按逐页代号标旧（这一刻之前的写），两者合起来不漏。整池 O(页数)，只在日志不可用时付一次。
 static int log_rebuild(struct shadow *s, struct mirror *m) {
+    m->rd_clean_ok = 0;
     if (!nvn_dirty_log_open(s->span, &m->log_id, &m->log_cur)) return 0;
     const size_t ps = nvn_dirty_page_size();
     enum { CH = 4096 };
@@ -240,6 +242,7 @@ static int log_rebuild(struct shadow *s, struct mirror *m) {
 }
 // 新镜像：一页都没同步过，整份置旧；游标从现在起。
 static int log_arm(struct shadow *s, struct mirror *m) {
+    m->rd_clean_ok = 0;
     const uint64_t words = (s->npages + 63) / 64, sums = (words + 63) / 64;
     m->stale = calloc(words ? (size_t)words : 1, sizeof *m->stale);
     m->stale_sum = calloc(sums ? (size_t)sums : 1, sizeof *m->stale_sum);
@@ -250,7 +253,7 @@ static int log_arm(struct shadow *s, struct mirror *m) {
     return 1;
 }
 // 日志不可用且重建不了：这份镜像改走逐页路径（synced 一直按同步时刻记着，逐页路径接得上；checked 没维护，关掉它的快路一次）
-static void log_drop(struct mirror *m) { free(m->stale); free(m->stale_sum); m->stale = m->stale_sum = NULL; m->path = MP_PLAIN; m->seen_ok = 0; }
+static void log_drop(struct mirror *m) { free(m->stale); free(m->stale_sum); m->stale = m->stale_sum = NULL; m->path = MP_PLAIN; m->seen_ok = 0; m->rd_clean_ok = 0; }
 // 弱链接[replay]：nvn_vk_cold_mirror_track
 // 弱链接[replay]：nvn_vk_cold_mirror_host_write
 // 弱链接[replay]：nvn_gpu_buf_mirror_track
@@ -930,15 +933,39 @@ static inline void sync_run(struct gw_cursor *cursor, struct shadow *s, struct m
     if (skipped) rp_perf_add(RP_PERF_BUF_SYNC_GW_KB, skipped / 1024);
 }
 static int resolve_part_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size, struct shadow *s, struct mirror *m, int count_resolve);
+// 收日志事件和重建只在序号缓存未命中时发生；回放的旧页位图独立于日志游标。
+static __attribute__((noinline)) int log_read_events(struct shadow *s, struct mirror *m, uint64_t prev_ser, uint64_t prev_k) {
+    int settled = 0;
+    const uint64_t rser = nvn_dirty_log_serial ? nvn_dirty_log_serial(&settled) : 0;
+    struct log_fill f = {s, m, 0};
+    const uint64_t cur0 = m->log_cur;
+    const int read = nvn_dirty_log_read(s->span, m->log_id, &m->log_cur, log_event, &f);
+    rp_perf_add(RP_PERF_BUF_LOG_EV, f.n); g_tl_logev += f.n;
+    if (!read) {
+        g_tl_rebuild++;
+        return log_rebuild(s, m);
+    }
+    m->rd_clean_ok = (uint8_t)(settled != 0);
+    m->rd_clean_ser = rser;
+    if (f.n) {
+        g_tl_cur0 = cur0; g_tl_cur1 = m->log_cur; g_tl_prev_ser = prev_ser;
+        g_tl_prev_gap = m->rd_k - prev_k;
+        if (m->rd_ser > g_tl_ev_ser) g_tl_ev_ser = m->rd_ser;
+    }
+    return 1;
+}
 // 脏页追加日志这条路的解析（见 log_arm 一节）：不逐页比代号，只灌新事件、在旧页位图里求交。
 static int resolve_log(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size, struct shadow *s, struct mirror *m) {
     rp_perf_add(RP_PERF_RES_N, 1);
-    struct log_fill f = {s, m, 0}; const uint64_t cur0 = m->log_cur;
-    const uint64_t rser = nvn_dirty_log_serial ? nvn_dirty_log_serial(NULL) : 0, prev_ser = m->rd_ser, prev_k = m->rd_k; m->rd_ser = rser; m->rd_k = ++g_rdk;
-    if (!nvn_dirty_log_read(s->span, m->log_id, &m->log_cur, log_event, &f)) {
-        rp_perf_add(RP_PERF_BUF_LOG_EV, f.n); g_tl_logev += f.n; g_tl_rebuild++;
-        if (!log_rebuild(s, m)) { log_drop(m); return resolve_part_locked(addr, len, mem, size, s, m, 0); }
-    } else { rp_perf_add(RP_PERF_BUF_LOG_EV, f.n); g_tl_logev += f.n; if (f.n) { g_tl_cur0 = cur0; g_tl_cur1 = m->log_cur; g_tl_prev_ser = prev_ser; g_tl_prev_gap = m->rd_k - prev_k; if (rser > g_tl_ev_ser) g_tl_ev_ser = rser; } }
+    const uint64_t rser = nvn_dirty_log_serial ? nvn_dirty_log_serial(NULL) : 0;
+    const uint64_t prev_ser = m->rd_ser, prev_k = m->rd_k;
+    m->rd_ser = rser; m->rd_k = ++g_rdk;
+    // 缓存的号已发布，之后若有未发布的写者，也会先推进 ser。
+    if (!(m->rd_clean_ok && rser == m->rd_clean_ser) && !log_read_events(s, m, prev_ser, prev_k)) {
+        log_drop(m);
+        return resolve_part_locked(addr, len, mem, size, s, m, 0);
+    }
+    // 此次范围外的旧位仍然有效，即使日志的游标已经赶上。
     const size_t ps = nvn_dirty_page_size();
     const uint64_t p = ((uintptr_t)addr - s->page0) / ps, q = ((uintptr_t)addr + len - 1 - s->page0) / ps;
     struct gw_cursor cursor = {0};

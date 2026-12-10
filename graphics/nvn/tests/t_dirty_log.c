@@ -49,6 +49,16 @@ void nvn_dirty_test_log_append_mid(void) {
     while (!atomic_load(&g_log_mid_release)) sched_yield();
 }
 
+static _Atomic int g_inval_hold, g_inval_entered, g_inval_release;
+void nvn_dirty_test_log_inval_mid(void) {
+    if (!atomic_load(&g_inval_hold)) return;
+    atomic_store(&g_inval_entered, 1);
+    while (!atomic_load(&g_inval_release)) sched_yield();
+}
+static void *replace_page(void *mem) {
+    return (void *)(uintptr_t)nvn_dirty_replace_range(mem, nvn_dirty_page_size());
+}
+
 // 收事件：把 [a, b) 记成页位图（相对 mem，最多 256 页）
 static uint8_t *g_mem; static size_t g_pg; static uint8_t g_hit[256]; static int g_events;
 static void collect(void *user, uintptr_t a, uintptr_t b) {
@@ -56,6 +66,51 @@ static void collect(void *user, uintptr_t a, uintptr_t b) {
     for (uintptr_t x = a; x < b; x += g_pg) { size_t k = (x - (uintptr_t)g_mem) / g_pg; if (x >= (uintptr_t)g_mem && k < 256) g_hit[k] = 1; }
 }
 static int read_log(const void *span, uint64_t id, uint64_t *cur) { memset(g_hit, 0, sizeof g_hit); g_events = 0; return nvn_dirty_log_read(span, id, cur, collect, NULL); }
+
+static void invalidation_serial(uint8_t *mem, size_t pg) {
+    int settled;
+    uint64_t ident, cursor;
+    nvn_dirty_add_range(mem, pg);
+    const void *span = nvn_dirty_span(mem, pg);
+    CK(nvn_dirty_log_open(span, &ident, &cursor) && cursor == 0);
+
+    const uint64_t before = nvn_dirty_log_serial(&settled);
+    CK(settled);
+    atomic_store(&g_inval_hold, 1);
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, replace_page, mem)) { CK(0); return; }
+    while (!atomic_load(&g_inval_entered)) sched_yield();
+    const uint64_t during = nvn_dirty_log_serial(&settled);
+    CK(during == before + 1 && !settled);
+    CK(nvn_dirty_log_serial(NULL) == during);
+    CK(read_log(span, ident, &cursor) && cursor == 0 && g_events == 0);
+    atomic_store(&g_inval_release, 1);
+    void *rc = NULL;
+    CK(!pthread_join(thread, &rc) && rc);
+    atomic_store(&g_inval_hold, 0);
+    CK(nvn_dirty_log_serial(&settled) == during && settled);
+    CK(!read_log(span, ident, &cursor));
+    nvn_dirty_remove_range(mem);
+
+    // 重叠会使原来的日志失效，即使两边一直可写，从未追加。
+    nvn_dirty_add_range(mem, 2 * pg);
+    span = nvn_dirty_span(mem, 2 * pg);
+    CK(nvn_dirty_log_open(span, &ident, &cursor) && cursor == 0);
+    const uint64_t overlap = nvn_dirty_log_serial(&settled);
+    nvn_dirty_add_range(mem + pg, 2 * pg);
+    CK(nvn_dirty_log_serial(&settled) == overlap + 1 && settled);
+    CK(!read_log(span, ident, &cursor));
+    nvn_dirty_remove_range(mem + pg);
+    nvn_dirty_remove_range(mem);
+
+    nvn_dirty_add_range(mem, pg);
+    span = nvn_dirty_span(mem, pg);
+    CK(nvn_dirty_log_open(span, &ident, &cursor) && cursor == 0);
+    const uint64_t remove = nvn_dirty_log_serial(&settled);
+    nvn_dirty_remove_range(mem);
+    CK(nvn_dirty_log_serial(&settled) == remove + 1 && settled);
+    CK(!read_log(span, ident, &cursor));
+}
 
 // 暂停已选中旧槽的写准备，确定性地交错注销、复用和另一池的写准备。
 static _Thread_local int pause_prep;
@@ -342,12 +397,25 @@ int main(void) {
         nvn_dirty_remove_range(cm);
     }
 
-    // 跟踪不可靠（mprotect 失败过）：一律不可用、页不算只读。全局状态，放最后
+    invalidation_serial(mem, pg);
+
+    // 跟踪不可靠（mprotect 失败过）：旧会话的日志不可用，开启新会话后可重新跟踪。
     nvn_dirty_add_range(mem, 256 * pg); span = nvn_dirty_span(mem, 256 * pg);
     CK(nvn_dirty_log_open(span, &id, &cur));
+    const uint64_t unusable = nvn_dirty_log_serial(&st);
     atomic_store(&g_fail_mp, 1); nvn_dirty_protect(mem, pg); atomic_store(&g_fail_mp, 0);
+    CK(nvn_dirty_log_serial(&st) == unusable + 1 && st);
     CK(!read_log(span, id, &cur) && !nvn_dirty_log_open(span, &id, &cur) && !nvn_dirty_page_armed(span, mem + 5 * pg));
-    nvn_dirty_remove_range(mem); nvn_dirty_reset_session();
+    nvn_dirty_remove_range(mem);
+    const uint64_t reset = nvn_dirty_log_serial(&st);
+    nvn_dirty_reset_session();
+    CK(nvn_dirty_log_serial(&st) == reset + 1 && st);
+    CK(!nvn_dirty_tracking_unreliable() && nvn_dirty_log_configure(1));
+    nvn_dirty_add_range(mem, pg);
+    span = nvn_dirty_span(mem, pg);
+    CK(span && nvn_dirty_log_open(span, &id, &cur));
+    nvn_dirty_remove_range(mem);
+    nvn_dirty_reset_session();
 
     printf("t_dirty_log：%d 项检查，%d 项红\n", checks, fails);
     return S2A_T_RESULT("t_dirty_log", fails);

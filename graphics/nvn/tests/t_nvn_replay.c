@@ -500,6 +500,15 @@ enum { FAKE_LOG_CAP = 64, AUTO_LOG_CAP = 1024 };
 static int g_log_fake_on, g_log_fake_bad; static uint64_t g_log_head, g_log_ident = 7;
 static struct { uintptr_t a, b; } g_log_ev[FAKE_LOG_CAP];
 static uint8_t g_log_unarmed[BLOCK_TEST_PAGES];   // 1 = 这一页加保护被并发解保护挡住（nvn_dirty_page_armed 答 0）
+static uint64_t g_manual_log_reads;
+static uint64_t g_test_log_ser;
+static int g_test_log_settled;
+#ifdef S2A_TEST_LOG_SERIAL_SKIP
+uint64_t nvn_dirty_log_serial(int *settled) {
+    if (settled) *settled = g_test_log_settled;
+    return g_test_log_ser;
+}
+#endif
 static uint64_t g_alog_events, g_alog_reads;   // 自动日志一共补了多少条事件、被读了几次（用例核「缺省开那一档真走了日志路」）
 static int fake_log_manual(const void *span) { return g_log_fake_on && g_block_mem && span == g_block_mem; }
 static int fake_log_ok(const void *span) { return fake_log_manual(span) && !g_log_fake_bad && !g_block_unreliable; }
@@ -529,6 +538,7 @@ int nvn_dirty_log_open(const void *span, uint64_t *ident, uint64_t *cursor) {
 }
 int nvn_dirty_log_read(const void *span, uint64_t ident, uint64_t *cursor, void (*fn)(void *, uintptr_t, uintptr_t), void *user) {
     if (fake_log_manual(span)) {
+        g_manual_log_reads++;
         if (!fake_log_ok(span) || ident != g_log_ident || g_log_head - *cursor > FAKE_LOG_CAP) return 0;
         for (uint64_t i = *cursor; i < g_log_head; i++) fn(user, g_log_ev[i % FAKE_LOG_CAP].a, g_log_ev[i % FAKE_LOG_CAP].b);
         *cursor = g_log_head; return 1;
@@ -4321,6 +4331,111 @@ static void t_buf_dirtylog(void) {
     g_block_unreliable = 0;
     nvn_be_pool_del(g_block_mem); nvn_be_shutdown_session();
     g_block_mem = NULL; g_buf_cpu_auto = 0; g_flag_buf_dirtylog = g_dirtylog_dflt; g_log_fake_on = 0;
+}
+
+// 同一全局序号下，镜像与贴图分别只读一次各自的日志。
+static void t_dirty_log_serial_skip(void) {
+#ifdef S2A_TEST_LOG_SERIAL_SKIP
+    const int skip = 1;
+#else
+    const int skip = 0;
+#endif
+    enum { PROBES = 32 };
+    nvn_be_shutdown_session(); res_fresh();
+    g_buf_cpu_auto = g_pg_tracked = g_flag_buf_dirtylog = g_log_fake_on = 1;
+    g_log_fake_bad = g_block_unreliable = 0;
+    g_log_head = 0;
+    g_log_ident++;
+    g_test_log_ser = 7;
+    g_test_log_settled = 1;
+    memset(g_log_unarmed, 0, sizeof g_log_unarmed);
+    g_block_mem = (uint8_t *)(((uintptr_t)g_block_arena + BLOCK_TEST_ALIGN - 1) & ~(uintptr_t)(BLOCK_TEST_ALIGN - 1));
+    const uint64_t base = (uintptr_t)g_block_mem;
+    memset(g_block_mem, 0x22, BLOCK_TEST_PAGES * PG);
+    memset(g_block_gen, 0, sizeof g_block_gen);
+    nvn_be_pool_add(g_block_mem, BLOCK_TEST_PAGES * PG);
+    tex_t t = mk_tex(17001, 0, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
+    t.mem = g_block_mem + 16 * PG;
+    nvn_be_sub_begin();
+    CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+
+    g_manual_log_reads = 0;
+    for (int i = 0; i < PROBES; i++) {
+        nvn_be_sub_begin();
+        CHECK(rp_buf_resolve(&g_fake_cmd, base, 2 * PG, NULL, NULL));
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    }
+    printf("dirty-log mirror reads: %llu (expected %d)\n", (unsigned long long)g_manual_log_reads, skip ? 1 : PROBES);
+    CHECK(g_manual_log_reads == (skip ? 1 : PROBES));
+
+    g_manual_log_reads = 0;
+    for (int i = 0; i < PROBES; i++) {
+        nvn_be_sub_begin();
+        CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL);
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    }
+    printf("dirty-log texture reads: %llu (expected %d)\n", (unsigned long long)g_manual_log_reads, skip ? 1 : PROBES);
+    CHECK(g_manual_log_reads == (skip ? 1 : PROBES));
+
+    // 两个新事件。第一次只同步第 0 页；第二次即使跳过日志，也必须把第 1 页的旧位同步掉。
+    g_test_log_ser += 2;
+    fake_log_write(0, 0x55); fake_log_write(1, 0x66);
+    nvn_gpu_buf mirror = NULL;
+    g_manual_log_reads = 0;
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, &mirror, NULL) && mirror && mirror->cpu);
+    if (mirror && mirror->cpu) CHECK(mirror->cpu[0] == 0x55 && mirror->cpu[PG] == 0x22);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_manual_log_reads == 1);
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base + PG, PG, &mirror, NULL) && mirror && mirror->cpu);
+    if (mirror && mirror->cpu) CHECK(mirror->cpu[PG] == 0x66);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_manual_log_reads == (skip ? 1 : 2));
+
+    // 写者先拿序号，连续两次核对时还未发布事件。完成时序号不变，仍须读取。
+    g_test_log_ser++;
+    g_test_log_settled = 0;
+    int uploads = g_nup;
+    g_manual_log_reads = 0;
+    for (int i = 0; i < 2; i++) {
+        nvn_be_sub_begin();
+        CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, NULL, NULL));
+        CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL);
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    }
+    CHECK(g_manual_log_reads == 4 && g_nup == uploads);
+    g_test_log_settled = 1;
+    fake_log_write(16, 0x77);
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, NULL, NULL));
+    CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_manual_log_reads == 6 && g_nup == uploads + 1);
+
+    // 贴图上传会重新起游标。随后换底作废，不追加事件，镜像和贴图均回原核对。
+    nvn_be_sub_begin();
+    CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    g_test_log_ser++;
+    g_log_fake_bad = 1;
+    memset(g_block_mem, 0x88, PG);
+    memset(t.mem, 0x99, t.L.size);
+    g_dirty_written = ++g_dirty_now;
+    g_block_gen[0] = g_block_gen[16] = g_dirty_written;
+    g_manual_log_reads = 0;
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, &mirror, NULL) && mirror && mirror->cpu);
+    if (mirror && mirror->cpu) CHECK(mirror->cpu[0] == 0x88);
+    CHECK(rp_tex_resolve(&t, &g_fake_cmd) != NULL);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_manual_log_reads == 2 && g_nup == uploads + 2);
+
+    nvn_be_tex_release(&t);
+    nvn_be_pool_del(g_block_mem);
+    nvn_be_shutdown_session();
+    g_block_mem = NULL;
 }
 
 static int g_readset_grow_fail;   // 用例设：区间表扩容失败（rp_test_readset_grow_fail）
@@ -12443,6 +12558,11 @@ int main(int argc, char **argv) {
         t_program_bind_stages();
         t_program_snapshot_identity();
         printf("program snapshot: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--dirty-log-serial-skip")) {
+        t_dirty_log_serial_skip();
+        printf("dirty-log serial skip: %d checks, %d failures\n", g_checks, g_fail);
         return g_fail != 0;
     }
     if (argc > 1 && !strcmp(argv[1], "--dirtylog-off")) { g_dirtylog_dflt = g_flag_buf_dirtylog = 0; argc--; argv++; }   // 关那一档：整套用例走逐页退回路径

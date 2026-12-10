@@ -20,6 +20,7 @@ native-test-nvn_replay:
 	@bad=$$($(NVN_REPLAY_SCAN) | grep -nE '\b(MTL[A-Za-z0-9_]*|CAMetal[A-Za-z]*|Vk[A-Z][A-Za-z0-9]*|VK_[A-Z0-9_]+|vk[A-Z][A-Za-z]*|ANativeWindow|AHardwareBuffer|OHNativeWindow|__system_property_get|getenv)\b|#(include|import) *[<"](Metal|QuartzCore|vulkan|android|jni|hilog)' || true); \
 	  if [ -n "$$bad" ]; then echo "【红】 回放核心出现图形 API / 平台专有内容（注释外）：$$bad"; exit 1; fi; \
 	  echo "分层扫描：回放核心注释外图形 API / 平台专有 0 处"
+	timeout 30 $(BUILD)/tests/t_nvn_replay --dirty-log-serial-skip   # 弱序号符号缺席，仍逐次读日志
 	timeout 30 $(BUILD)/tests/t_nvn_replay --split-draws
 	timeout 30 $(BUILD)/tests/t_nvn_replay --split-idle
 	timeout 30 $(BUILD)/tests/t_nvn_replay docs/直连_Vulkan回放接线表.tsv
@@ -92,6 +93,16 @@ native-test-nvn_replay:
 	timeout 30 $(BUILD)/tests/t_nvn_replay --dirtylog-off docs/直连_Vulkan回放接线表.tsv   # 开关 nvk_buf_dirtylog 关那一档整套再跑一遍：逐页退回路径
 	@echo '✓ t_nvn_replay：回放核心状态继承 / 未接命令报名 / 一次提交一段 / 完成后回写 / 接线表与名字表一致 / 分层扫描'
 TEST_TARGETS += native-test-nvn_replay
+# 单独链接序号替身，计数覆盖固定序号、未完成发布、追加、作废和镜像旧页。
+NATIVE_TEST_OWN += replay_dirty_log_serial_skip
+.PHONY: native-test-replay_dirty_log_serial_skip
+native-test-replay_dirty_log_serial_skip:
+	@mkdir -p $(BUILD)/tests
+	$(CC) $(CFLAGS) -DS2A_TEST_LOG_SERIAL_SKIP -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	  -o $(BUILD)/tests/t_replay_dirty_log_serial_skip graphics/nvn/tests/t_nvn_replay.c graphics/nvn/tests/nvn_clear_view_unused.c $(NVN_REPLAY_CORE) $(NVN_REPLAY_WEAK) -lm
+	timeout 30 $(BUILD)/tests/t_replay_dirty_log_serial_skip --dirty-log-serial-skip
+TEST_TARGETS += native-test-replay_dirty_log_serial_skip
+
 # 交段笔数缺省（rp_exec.c rp_split_draws）：编译期断言，非安卓 300 / 安卓 64；期望写反必须编不过
 .PHONY: native-test-split_default
 native-test-split_default:

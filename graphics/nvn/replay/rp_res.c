@@ -51,6 +51,7 @@ struct rp_tex {
     uint8_t prefer_plain;      // 转入拷贝用途后保留原解码存储，避免同一图在两种存储之间反复复制
     uint8_t check_dirty;       // 上次核对内容时判过脏、但没能传（没有段 / 上传失败）：下一次必须重查
     uint8_t rs, rs_logged, rs_fails;   // 内部分辨率（rp_rscale.inc）：状态 RS_*、覆盖面报告打过候选行、退回原尺寸失败次数
+    uint8_t rd_clean_ok;      // 成功读日志之前取到的序号已完整发布
     uint8_t log_ok;            // 在所属池的脏页追加日志上有游标（log_span / log_id / log_cur）：核对只读游标之后的事件、与本贴图范围求交
     uint8_t unarmed;           // 最近一次上传时有页加保护没落地（被并发的解保护挡住、此刻仍可写）：之后的写可能不缺页、不进日志也不推代号，这次上传不算同步
     uint8_t gl_defer;          // 上传因按需落回连续推迟的次数（满 GLAND_DEFER_MAX 这次不等；传成了清零）
@@ -76,6 +77,7 @@ struct rp_tex {
     uint64_t (*runs)[2]; int nruns;   // 虚拟池贴图：背后连续物理页的段（物理地址、字节数）；0 = 还没缓存，-1 = 段太多不缓存
     const void *span;          // 跟踪区间句柄（nvn_dirty_span）：NULL = 这段内存没被写跟踪，只能每次保守查
     const void *log_span; uint64_t log_id, log_cur; uint64_t rd_ser;   // rd_ser：读数（nvk_draw_same 比对档）：上次读这张贴图日志时的日志序号   // 脏页日志游标（tex_log_arm 起；log_ok 为 0 时不用）
+    uint64_t rd_clean_ser;
     const uint8_t *mem; uint64_t size;
     uint32_t rs_w, rs_h;       // 内部分辨率：已缩时后端存储的实际宽高（游戏看到的仍是 d.width / d.height）
     nvn_gpu_tex_desc gd;       // 建图描述（只在内部分辨率开着时记）：换存储按它照建
@@ -1312,6 +1314,7 @@ static int cpu_content(const tex_t *t, int *sparse) {
 // 之后这张贴图的页再变可写必然在游标之后留一条事件。只在上传时读开关；开关关 / 起不了日志时 log_ok = 0，核对照旧整张逐页比。
 static void tex_log_arm(struct rp_tex *x, const tex_t *t) {
     x->log_ok = 0;
+    x->rd_clean_ok = 0;
     if (!nvn_plat_flag("nvk_buf_dirtylog", 1)) return;
     uint64_t wlo, whi; tex_window(t, &wlo, &whi);   // 与 upload_all 的保护 / 跟踪句柄同一段：只有池里那段
     const void *sp = nvn_dirty_span(t->mem + wlo, whi - wlo);
@@ -1340,11 +1343,15 @@ static void tex_log_event(void *u, uintptr_t a, uintptr_t b) {
 }
 // 内容自上次上传后是否被写过：有日志游标先读日志（按事件数付钱）；日志不可用 / 环绕 / 换底 / 句柄变了 → 计一次退回，
 //   重起游标后照旧整张逐页比代号（逐页比的结论对新游标同样成立：取游标之后的写都会进日志）。返回 1 = 脏。
+// 弱链接[replay]：nvn_dirty_log_serial
+uint64_t nvn_dirty_log_serial(int *settled) __attribute__((weak));
 static uint64_t vt_lser(int *settled);   // 定义在取视图跟踪那一节
-static int tex_content_dirty(struct rp_tex *x, const tex_t *t) {
+static __attribute__((noinline)) int tex_check_dirty(struct rp_tex *x, const tex_t *t) {
     uint64_t wlo, whi; tex_window(t, &wlo, &whi);   // 只看池里那段：池外字节恒按 0（rp_tex_src），不会被写
     const uintptr_t a = (uintptr_t)t->mem + wlo; const uint64_t n = whi - wlo;
     if (x->log_ok) {
+        int settled = 0;
+        const uint64_t rser = nvn_dirty_log_serial ? nvn_dirty_log_serial(&settled) : 0;
         struct tex_byte_runs runs;
         struct tex_log_q q = { .a = a, .b = a + n };
         if (x->byte_cache && !g_tex_auto.cooldown && !wlo && whi == t->L.size) {
@@ -1354,6 +1361,8 @@ static int tex_content_dirty(struct rp_tex *x, const tex_t *t) {
         }
         { int st_; g_tl_up_prevser = x->rd_ser; x->rd_ser = vt_lser(&st_); }
         if (x->log_span == x->span && nvn_dirty_log_read(x->log_span, x->log_id, &x->log_cur, tex_log_event, &q)) {
+            x->rd_clean_ok = (uint8_t)(settled != 0);
+            x->rd_clean_ser = rser;
             rp_perf_add(RP_PERF_TEX_LOG_N, 1); rp_perf_add(RP_PERF_TEX_LOG_EV, q.ev);
             return q.hit && (!q.runs || !tex_bytes_unchanged(x, t, &runs));
         }
@@ -1363,6 +1372,16 @@ static int tex_content_dirty(struct rp_tex *x, const tex_t *t) {
     const size_t pg = nvn_dirty_page_size();
     rp_perf_add(RP_PERF_TEX_CHECK_PAGES, n ? ((a + n - 1) / pg - a / pg + 1) : 0);   // nvn_dirty_since 要逐页比的页数（上限）
     return nvn_dirty_since((const void *)a, n, x->stamp);
+}
+
+static inline __attribute__((always_inline)) int tex_content_dirty(struct rp_tex *x, const tex_t *t) {
+    // 已发布的缓存序号若仍是当前号，期间没有新开始的追加或作废。
+    if (x->log_ok && x->rd_clean_ok && x->log_span == x->span &&
+        nvn_dirty_log_serial && nvn_dirty_log_serial(NULL) == x->rd_clean_ser) {
+        rp_perf_add(RP_PERF_TEX_LOG_N, 1);
+        return 0;
+    }
+    return tex_check_dirty(x, t);
 }
 
 static void vf_drop_of(const struct rp_tex *x);   // 按目标取视图的表里指着这份存储的项（定义在那张表后面）
@@ -1549,7 +1568,7 @@ static int upload_all(const tex_t *t, struct rp_tex *x, nvn_gpu_cmd c, int track
     if (x->sparse) {   // 虚拟池贴图：先取映射代号、给背后的物理页加保护、取写代号，再按页表读：取代号之后的映射 / 写下次查得到
         vg = nvn_sparse_gen();
         if (track) { nvn_sparse_protect(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size); st = nvn_dirty_now(); }
-        x->span = NULL; x->log_ok = 0;   // 页表上的物理页不在这张贴图自己的跟踪区间里：核对走 sparse_clean
+        x->span = NULL; x->log_ok = 0; x->rd_clean_ok = 0;   // 页表上的物理页不在这张贴图自己的跟踪区间里：核对走 sparse_clean
         if (!(part = sparse_read(t, &miss))) { nvn_unimpl("limit", "tex_sparse_copy_alloc", t); return -1; }
         src = part;
     } else {
@@ -3012,8 +3031,6 @@ static uint64_t vm_stamp_now(void) {
 static nvn_gpu_view view_by_id_decl_raw(int id, uint8_t dtt, uint8_t dcls, int elem, nvn_gpu_cmd c, tex_t *t_out);
 // 一笔里取视图 / 采样器能不能整段沿用上一笔（nvk_draw_same）：跟踪窗口里只要有一次取法不归备忘管，就不沿用；归备忘管的，沿用的前提就是备忘的前提
 //   （登记 / 序号 / 备忘三个代号没变；CPU 内容的还要写代号、映射代号、段没变），并且照备忘命中那样把表里的视图标成本轮已交出
-// 弱链接[replay]：nvn_dirty_log_serial
-uint64_t nvn_dirty_log_serial(int *settled) __attribute__((weak));
 static uint64_t vt_lser(int *settled) { *settled = 1; return nvn_dirty_log_serial ? nvn_dirty_log_serial(settled) : 0; }   // 缺页时先追加日志、后推代际：只比写代号会在空窗里说「没变」
 static _Thread_local struct { int on, bad, cpu, n, lbusy; int slot[64]; uint64_t dnow, dmap, seg, lser; } g_vt;
 void rp_view_track_begin(void) { g_vt.on = 1; g_vt.bad = g_vt.cpu = g_vt.n = 0; { int st; g_vt.lser = vt_lser(&st); g_vt.lbusy = !st; } g_vt.dnow = nvn_dirty_now(); g_vt.dmap = nvn_dirty_mapping_generation(); g_vt.seg = rp_seg_serial(); }

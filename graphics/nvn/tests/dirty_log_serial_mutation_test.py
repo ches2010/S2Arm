@@ -26,13 +26,14 @@ FLAGS = ['-O1', '-g', '-Wall', '-Wextra', '-Werror', '-std=c11', '-D_DEFAULT_SOU
          '-I' + str(ROOT / 'runtime/include'), '-I' + str(ROOT / 'graphics/nvn/gfx/nvn')]
 
 SERIAL_FN = '''uint64_t nvn_dirty_log_serial(int *settled) {
+    if (!settled) return atomic_load_explicit(&g_log_ser, memory_order_acquire);
     uint64_t s1, pub, s2;
     do {
         s1 = atomic_load_explicit(&g_log_ser, memory_order_acquire);
         pub = atomic_load_explicit(&g_log_pub, memory_order_acquire);
         s2 = atomic_load_explicit(&g_log_ser, memory_order_acquire);
     } while (s1 != s2);
-    if (settled) *settled = pub == s2;
+    *settled = pub == s2;
     return s2;
 }'''
 SER = '    atomic_fetch_add_explicit(&g_log_ser, 1, memory_order_acq_rel);'
@@ -72,7 +73,7 @@ def main():
         ('恒返 0 / settled=1（线上旧行为）', SERIAL_FN, 'uint64_t nvn_dirty_log_serial(int *settled) { if (settled) *settled = 1; return 0; }',
          'st == 1 && s_after > s_idle'),
         ('总是 settled=1', SERIAL_FN,
-         SERIAL_FN.replace('if (settled) *settled = pub == s2;', 'if (settled) *settled = 1;'),
+         SERIAL_FN.replace('*settled = pub == s2;', '(void)pub; *settled = 1;'),
          'st == 0 && s_mid > s_after'),
         ('pub 在 ser 前加', None, None, 'st == 0 && s_mid > s_after'),
         # 槽的区间写完、seq 还没发布就让 pub 追上：读者见 settled=1，读日志却停在这条前面（回放会把漏了这条的解析结果给下一笔）
