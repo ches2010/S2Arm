@@ -56,7 +56,9 @@ int rp_shader_resolve_compute(const struct rp_prog **o){*o=&prog;return 0;}
 int rp_shader_resolve(const struct rp_shader_req *q,const struct rp_prog **o){(void)q;*o=NULL;return -1;}
 void rp_pass_barrier(uint32_t bits){pending|=bits;}
 uint32_t rp_pass_take_barrier(void){uint32_t b=pending;pending=0;return b;}
-int rp_pass_sb_hit(uint64_t lo, uint64_t hi) { (void)lo; (void)hi; return 0; } void rp_pass_sb_note(uint64_t lo, uint64_t hi) { (void)lo; (void)hi; } int rp_pass_has_draws(void) { return 0; } void rp_pass_order_split(nvn_gpu_cmd c) { (void)c; }   // 前光栅写同址的通道账：本用例不测，不相交、不拆
+int rp_pass_sb_hit(uint64_t lo, uint64_t hi) { (void)lo; (void)hi; return 0; } void rp_pass_sb_note(uint64_t lo, uint64_t hi) { (void)lo; (void)hi; }
+void rp_pass_sb_note_batch(const uint64_t *lo, const uint64_t *hi, int n) { (void)lo; (void)hi; (void)n; }
+int rp_pass_has_draws(void) { return 0; } void rp_pass_order_split(nvn_gpu_cmd c) { (void)c; }   // 前光栅写同址的通道账：本用例不测，不相交、不拆
 uint64_t nvn_ga2ca(uint64_t a){return a;}
 int nvn_dpool_base(const void *p,int t){(void)p;(void)t;return 0;}
 const prog_t *nvn_prog_snap_get(uint64_t s,uint8_t k[6][8],uint8_t *o,uint8_t t[6]){(void)s;(void)k;(void)o;(void)t;return NULL;}

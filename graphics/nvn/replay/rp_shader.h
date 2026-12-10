@@ -69,7 +69,10 @@ struct rp_prog {
     const struct rp_cold_proof *cold;
     const struct rp_vac *vac;                                 // 顶点存储拆分（编译结果 vertexCompute）：这笔绘制之前派发的计算版；NULL = 没有。来源持有，随程序释放
     uint64_t read_mask[RP_PROG_STAGES][2];                    // 位 i = 布局项 i 参与「计算写之后逐项找读」的扫描：有读访问位或常量缓冲项
-    uint8_t read_mask_ready;                                  // 1 = 上面这份位图已按最终布局算好
+    uint8_t read_mask_ready;                                  // 1 = 位图与存储访问事实已按最终布局算好
+    uint16_t sbo_ssbo_mask[RP_PROG_STAGES], sbo_ssbo_prew[RP_PROG_STAGES];
+    uint8_t sbo_ssbo_stages, sbo_wany, shader_writes;
+    uint8_t sbo_ordered;                                      // 每阶段的有效 SSBO 槽严格升序，可按位图保留登记顺序
 };
 // 按最终布局算 read_mask（程序发布后布局不再变；注册 / 编译完成时调一次）。
 void rp_prog_read_mask_update(struct rp_prog *p) __attribute__((weak));   // 宿主链接替身可不链 rp_draw.c

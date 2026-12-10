@@ -65,6 +65,7 @@ void rp_pass_barrier(uint32_t bits);   // 游戏的屏障：记下位，下一�
 //   rp_pass_order_split：结束当前通道，下一个通道开头补顺序屏障
 int rp_pass_sb_hit(uint64_t lo, uint64_t hi);
 void rp_pass_sb_note(uint64_t lo, uint64_t hi);
+void rp_pass_sb_note_batch(const uint64_t *lo, const uint64_t *hi, int n);
 int rp_pass_has_draws(void);
 void rp_pass_order_split(nvn_gpu_cmd c);
 uint32_t rp_pass_take_barrier(void);   // 通道外的计算派发前调：取走待发的游戏屏障位（取完清零），由调用方交给后端

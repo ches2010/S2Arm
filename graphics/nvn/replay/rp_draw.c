@@ -20,7 +20,15 @@
 #pragma weak rp_tex_afbc_generation
 #pragma weak nvn_gpu_xfb_set
 
-static uint64_t afbc_generation(void) { return rp_tex_afbc_generation ? rp_tex_afbc_generation() : 0; }
+static uint64_t afbc_generation(void) {
+    const uint64_t gen = rp_tex_afbc_generation ? rp_tex_afbc_generation() : 0;
+#ifdef S2A_TEST_STORE_ORDER
+    uint64_t rp_test_store_afbc_generation(void);
+    return gen + rp_test_store_afbc_generation();
+#else
+    return gen;
+#endif
+}
 
 #include "rp_shader.h"
 #include "rp_access.h"
@@ -300,45 +308,104 @@ static int rp_fu_storage_bound(void) {
 #define g_sbo_n    (R->sbo_n)
 #define g_sbo_wany (R->sbo_wany)
 static uint64_t sb_len(const p_bind_buf *sb, int ssbo);
-static void sbo_add(uint64_t lo, uint64_t n, int w) {
-    struct rp_rec *const R = rp_rec_cur;
+static inline int shader_writes_entry(const nvn_gpu_layout_ent *e) {
+    return (e->access & NVN_GPU_ACC_W) && (e->src_kind == NVN_RB_IMG || e->src_kind == NVN_RB_IMGU || e->src_kind == NVN_RB_IMGA || e->src_kind == NVN_RB_SBUFP || e->src_kind == NVN_RB_GMEM || e->src_kind == NVN_RB_SBUFQ);
+}
+static void store_facts_fill(struct rp_prog *p) {
+    p->sbo_ssbo_stages = p->sbo_wany = p->shader_writes = 0;
+    p->sbo_ordered = 1;
+    for (int st = 0; st < RP_PROG_STAGES; st++) {
+        uint16_t mask = 0, prew = 0;
+        for (uint32_t i = 0; i < p->nent[st] && i < RP_PROG_ENT_MAX; i++) {
+            const nvn_gpu_layout_ent *e = &rp_prog_ent(p, st)[i];
+            const int writes = shader_writes_entry(e);
+            p->shader_writes |= writes;
+            const int pre = st != NVN_GPU_SH_FS && writes;
+            if (e->src_kind == NVN_RB_SBUFP) {
+                if (e->src_reg >= 16) continue;
+                const unsigned bit = 1u << e->src_reg;
+                // 重复或倒序会影响 SBO_MAX 和通道账的首项合并，须按原布局顺序登记。
+                if (mask >= bit) p->sbo_ordered = 0;
+                mask |= bit;
+                if (pre) prew |= bit;
+            } else if (pre) p->sbo_wany = 1;
+        }
+        p->sbo_ssbo_mask[st] = mask;
+        p->sbo_ssbo_prew[st] = prew;
+        if (mask) p->sbo_ssbo_stages |= 1u << st;
+    }
+}
+static void sbo_add(struct rp_rec *R, uint64_t lo, uint64_t n, int w) {
     if (!n) return;
     if (g_sbo_n == SBO_MAX) { if (w) g_sbo_wany = 1; return; }   // 记不下的写按「说不清」算，宁可多拆一次
     g_sbo_lo[g_sbo_n] = lo; g_sbo_hi[g_sbo_n] = lo + n; g_sbo_w[g_sbo_n] = (uint8_t)(w != 0); g_sbo_n++;
 }
-static void pass_store_order(nvn_gpu_cmd c, uint32_t streams) {
-    struct rp_rec *const R = rp_rec_cur;
-    g_sbo_n = 0; g_sbo_wany = 0; int any_w = 0;
-    for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < g_prog->nent[st] && i < RP_PROG_ENT_MAX; i++) {
-        const nvn_gpu_layout_ent *e = &rp_prog_ent(g_prog, st)[i];
+static int sbo_slot(struct rp_rec *R, int st, unsigned reg, int pre_w) {
+    const p_bind_buf *sb = &rp_S.ssbo[st][reg];
+    const uint64_t len = sb_len(sb, 1);   // 游戏绑的原范围，对齐补出的宿主窗口不算
+    if (!len) return 0;   // 没绑真实内存：空缓冲照画，不碰游戏地址
+    sbo_add(R, sb->addr, len, pre_w);
+    return pre_w;
+}
+static int sbo_scan(struct rp_rec *R, const struct rp_prog *pg) {
+    int any_w = 0;
+    for (int st = 0; st < RP_PROG_STAGES; st++) for (uint32_t i = 0; i < pg->nent[st] && i < RP_PROG_ENT_MAX; i++) {
+        const nvn_gpu_layout_ent *e = &rp_prog_ent(pg, st)[i];
         const int pre_w = st != NVN_GPU_SH_FS && (e->access & NVN_GPU_ACC_W);
         if (e->src_kind == NVN_RB_SBUFP) {
-            const p_bind_buf *sb = e->src_reg < 16 ? &rp_S.ssbo[st][e->src_reg] : NULL;
-            const uint64_t n = sb ? sb_len(sb, 1) : 0;   // 游戏绑的那一段（不是对齐后的宿主窗口：对齐补出来的余数不是这块缓冲的）
-            if (!n) continue;   // 没绑真实内存（空缓冲照画，见 sb_unmapped）：不碰游戏内存
-            sbo_add(sb->addr, n, pre_w); any_w |= pre_w;
-        } else if (pre_w && (e->src_kind == NVN_RB_GMEM || e->src_kind == NVN_RB_IMG || e->src_kind == NVN_RB_IMGU || e->src_kind == NVN_RB_IMGA || e->src_kind == NVN_RB_SBUFQ)) {
-            g_sbo_wany = 1;
-        }
+            if (e->src_reg < 16) any_w |= sbo_slot(R, st, e->src_reg, pre_w);
+        } else if (pre_w && shader_writes_entry(e)) g_sbo_wany = 1;
     }
-    for (int i = 0; i < 16; i++) if (streams >> i & 1) sbo_add(nvn_ga2ca(rp_S.vbuf[i].address), rp_S.vbuf[i].size, 0);
+    return any_w;
+}
+static void pass_store_order(nvn_gpu_cmd c, int nv, const uint64_t *vaddr, const uint64_t *vlen) {
+    struct rp_rec *const R = rp_rec_cur;
+    const struct rp_prog *pg = g_prog;
+    g_sbo_n = 0; g_sbo_wany = 0;
+    int any_w = 0;
+    if (pg->read_mask_ready && pg->sbo_ordered) {
+        g_sbo_wany = pg->sbo_wany;
+        for (unsigned stages = pg->sbo_ssbo_stages; stages; stages &= stages - 1) {
+            const int st = __builtin_ctz(stages);
+            const unsigned prew = pg->sbo_ssbo_prew[st];
+            for (unsigned slots = pg->sbo_ssbo_mask[st]; slots; slots &= slots - 1) {
+                const unsigned reg = (unsigned)__builtin_ctz(slots);
+                any_w |= sbo_slot(R, st, reg, (prew >> reg) & 1);
+            }
+        }
+    } else any_w = sbo_scan(R, pg);
+    for (int i = 0; i < nv; i++) sbo_add(R, vaddr[i], vlen[i], 0);
     if (!(any_w || g_sbo_wany) || !rp_pass_has_draws()) return;
     int hit = g_sbo_wany;
     for (int k = 0; k < g_sbo_n && !hit; k++) if (g_sbo_w[k]) hit = rp_pass_sb_hit(g_sbo_lo[k], g_sbo_hi[k]);
     if (hit) rp_pass_order_split(c);
 }
-static void pass_store_note(void) { struct rp_rec *const R = rp_rec_cur; for (int k = 0; k < g_sbo_n; k++) rp_pass_sb_note(g_sbo_lo[k], g_sbo_hi[k]); }
+static void pass_store_note(void) {
+    struct rp_rec *const R = rp_rec_cur;
+    if (g_sbo_n) rp_pass_sb_note_batch(g_sbo_lo, g_sbo_hi, g_sbo_n);
+}
 // 程序的着色器会不会写存储缓冲 / 存储图像（布局项的写访问位；同 iOS nvn_mtl.m swrite_note 的判据）。回放层按它记「通道里有着色器写」（rp_pass_note_draw），
 // 游戏随后发顺序屏障时据此在下一笔绘制前拆通道（rp_pass.c rp_pass_barrier）。
 static int prog_shader_writes(const struct rp_prog *pg) {
     if (!pg) return 0;
+    if (pg->read_mask_ready) return pg->shader_writes;
     for (int st = 0; st < RP_PROG_STAGES; st++)
         for (uint32_t i = 0; i < pg->nent[st]; i++) {
             const nvn_gpu_layout_ent *e = &rp_prog_ent(pg, st)[i];
-            if ((e->access & NVN_GPU_ACC_W) && (e->src_kind == NVN_RB_IMG || e->src_kind == NVN_RB_IMGU || e->src_kind == NVN_RB_IMGA || e->src_kind == NVN_RB_SBUFP || e->src_kind == NVN_RB_GMEM || e->src_kind == NVN_RB_SBUFQ)) return 1;
+            if (shader_writes_entry(e)) return 1;
         }
     return 0;
 }
+#ifdef S2A_TEST_STORE_ORDER
+int rp_test_pass_store_order(const struct rp_prog *pg, int nv, const uint64_t *vaddr, const uint64_t *vlen) {
+    struct rp_rec *const R = rp_rec_cur;
+    const struct rp_prog *old = g_prog;
+    g_prog = pg;
+    pass_store_order(NULL, nv, vaddr, vlen);
+    g_prog = old;
+    return prog_shader_writes(pg);
+}
+#endif
 // 有程序反射时：只看着色器真写不写（布局项的写访问位，iOS nvn_mtl.m shader_writes 同判据）。绑着存储缓冲但只读的不算——
 //   很多游戏每笔都绑存储缓冲，按「绑了就不可跳」等于一笔都跳不了，首遇管线就把提交线程卡到编完。
 static int rp_fu_storage_write(void) { struct rp_rec *const R = rp_rec_cur; return rp_S.tf_on || prog_shader_writes(g_prog); }
@@ -889,6 +956,7 @@ static void read_mask_fill(const struct rp_prog *p, uint64_t m[RP_PROG_STAGES][2
 }
 void rp_prog_read_mask_update(struct rp_prog *p) {
     read_mask_fill(p, p->read_mask);
+    store_facts_fill(p);
     p->read_mask_ready = 1;
 }
 
@@ -2912,8 +2980,9 @@ draw_rebind:   // 出库回退落地：g_prog 已换现编版（pso_dirty 已置
     const uint64_t ib_bytes = ib_reg ? (uint64_t)count * (di->itype == 0 ? 1u : di->itype == 1 ? 2u : 4u) : 0;
     nvn_gpu_buf ib_pre_buf = NULL; uint64_t ib_pre_off = 0; int ib_pre_ok = 0;
     if (ib_reg && ib_bytes && ib_reuse_hit(c, di->ibuf, ib_bytes, &ib_pre_buf, &ib_pre_off)) ib_pre_ok = 1;
+    uint64_t vaddr[16], vlen[16]; int nv = 0;   // [0, nv) 是真实顶点流；附带解析的索引留在 nv
     {   // 一次抢锁解析全部顶点流（逐段各抢一次时这把锁和完成线程互抢，重叠档能吃到 13.7–16.6 毫秒/帧）
-        uint64_t vaddr[16], vlen[16], voff[16]; unsigned char vok[16]; int nv = 0;
+        uint64_t voff[16]; unsigned char vok[16];
         for (int i = 0; i < 16; i++) if (streams >> i & 1) {
             uint64_t va = nvn_ga2ca(rp_S.vbuf[i].address), vn = rp_S.vbuf[i].size;   // 记录里的顶点缓冲地址是 GPU 地址
             if (!va || !vn) { skip("vertex_stream_unbound", rec); return; }
@@ -3509,7 +3578,7 @@ afbc_draw_rebind:;
     rp_pass_want_layered(c, g_prog->layer_out);   // 写层号的程序按分层通道画（八方旅人 32x32x32 调色 LUT：每个实例写一层）
     if (g_prog->adv_blend) rp_pass_force_feedback();   // 高级混合：片元读本笔之前的颜色附件，快照每笔重拍（不等游戏屏障）
     rp_pass_want_slice(c, g_prog->layer_sel ? (int)g_layer_cur : -1);   // 选层折叠：这一遍只挂目标第 g_layer_cur 层
-    pass_store_order(c, streams);   // 前光栅阶段写与本通道已有访问同址：先结束通道（rp_pass.c rp_pass_sb_hit）
+    pass_store_order(c, nv, vaddr, vlen);   // 前光栅阶段写与本通道已有访问同址：先结束通道（rp_pass.c rp_pass_sb_hit）
     rp_pass_prepare_draw(c, color_write_mask);   // 有效写掩码与像素区域共同决定这一笔的通道
     int depth_access = 0;
     if (rp_S.ds.dt) {

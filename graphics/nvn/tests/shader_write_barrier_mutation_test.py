@@ -4,7 +4,9 @@
 变异落在 rp_pass.c 或 rp_draw.c；每个变异体在 build/ 下的副本里只重编被改的那个文件再链接，源码树不动。
 
 用法：python3 shader_write_barrier_mutation_test.py
+仅跑存储访问快路及其独立负对照：python3 shader_write_barrier_mutation_test.py --store-order-only
 """
+import argparse
 import os
 import shutil
 import subprocess
@@ -77,10 +79,27 @@ mutations = [
     ('新通道开头不清账', PASS, [('P.sw_pend = P.sw_split = 0; P.nsb = P.sb_over = 0;', 'P.sw_pend = P.sw_split = 0;')],
      't_vtx_store_war RBRAWAWB：通道 3（期望 2）'),
 ]
+store_mutations = [
+    ('乱序和重复槽仍走位图', DRAW,
+     'if (pg->read_mask_ready && pg->sbo_ordered) {', 'if (pg->read_mask_ready) {', 'overflow'),
+    ('片元写混入前光栅写位', DRAW, 'if (pre) prew |= bit;', 'if (writes) prew |= bit;', 'mask-prew'),
+    ('槽位写掩码只保留最后一个', DRAW, 'if (pre) prew |= bit;', 'if (pre) prew = bit;', 'mask-prew'),
+    ('丢地址不明的前光栅写', DRAW, '} else if (pre) p->sbo_wany = 1;', '}', 'unknown-write'),
+    ('已发布程序不记着色器写', DRAW, 'if (pg->read_mask_ready) return pg->shader_writes;',
+     'if (pg->read_mask_ready) return 0;', 'shader-writes'),
+    ('绘制访问表满时略掉写', DRAW, 'if (g_sbo_n == SBO_MAX) { if (w) g_sbo_wany = 1; return; }',
+     'if (g_sbo_n == SBO_MAX) return;', 'overflow'),
+    ('通道访问账已满仍读批次', PASS, 'if (!P.open || P.sb_over || n <= 0) return;',
+     'if (!P.open || n <= 0) return;', 'batch-overflow'),
+    ('批次中途写满仍继续读', PASS, '        if (P.sb_over) break;\n', '', 'batch-break'),
+    ('附带解析的索引也记作顶点流', DRAW,
+     'pass_store_order(c, nv, vaddr, vlen);', 'pass_store_order(c, nv + 1, vaddr, vlen);', 'index-ledger'),
+    ('换底回退时重复解析顶点流', DRAW, '    goto afbc_draw_rebind;', '    goto draw_rebind;', 'vb-translation'),
+]
 others = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',
           *('graphics/nvn/replay/' + x for x in ('rp_exec.c','rp_split.c', 'rp_copy_t2b.c', 'rp_clear_tex.c', 'rp_draw_tex.c', 'rp_state.c', 'rp_entry.c', 'rp_res.c', 'rp_buf.c', 'rp_present.c', 'nvn_unimpl.c')),
           'graphics/nvn/gfx/nvn/nvn_tex.c', 'graphics/nvn/gfx/tex/nvn_deswizzle.c']
-flags = ['-O1', '-g', '-Wall', '-Wextra', '-Wno-unused-parameter', '-std=c11', '-D_DEFAULT_SOURCE', '-DS2A_TEST_TS_ALLOC', '-DS2A_GPU_LAND_TEST', '-DS2A_TEST_TREG_SCRUB',
+flags = ['-O1', '-g', '-Wall', '-Wextra', '-Wno-unused-parameter', '-std=c11', '-D_DEFAULT_SOURCE', '-DS2A_TEST_TS_ALLOC', '-DS2A_GPU_LAND_TEST', '-DS2A_TEST_TREG_SCRUB', '-DS2A_TEST_STORE_ORDER',
          *('-I' + str(ROOT / x) for x in ('.', 'graphics/nvn/gfx/nvn', 'graphics/nvn/gfx/nvn/include', 'graphics/nvn/gfx/tex', 'graphics/nvn/replay'))]
 link = subprocess.run([sys.executable, str(ROOT / 'tools/weak_link_decl.py'), 'flags', 'replay'], check=True, capture_output=True, text=True).stdout.split() if sys.platform == 'darwin' else []
 objs = []
@@ -93,16 +112,19 @@ def compile_one(d, rel, code, strict):
     return str(o)
 
 
-def run(name, rel, code, base_objs):   # rel：被改的文件；base_objs：{rel: 未改的 .o}
+def run(name, rel, code, base_objs, mode=None):   # rel：被改的文件；base_objs：{rel: 未改的 .o}
     d = OUT / name
     shutil.rmtree(d, ignore_errors=True); d.mkdir(parents=True)
     mine = compile_one(d, rel, code, name == 'positive')
     exe = d / 't'
     subprocess.run([CC, *objs, *(v for k, v in base_objs.items() if k != rel), mine, *link, '-lm', '-o', str(exe)], check=True, cwd=ROOT)
-    return subprocess.run([str(exe), str(ROOT / 'docs/直连_Vulkan回放接线表.tsv')], capture_output=True, text=True, cwd=ROOT, timeout=180)
+    return subprocess.run([str(exe), mode or str(ROOT / 'docs/直连_Vulkan回放接线表.tsv')], capture_output=True, text=True, cwd=ROOT, timeout=180)
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--store-order-only', action='store_true')
+    args = parser.parse_args()
     for x in others:
         o = OUT / ('obj_%s.o' % Path(x).stem)
         subprocess.run([CC, *flags, '-Werror', '-c', str(ROOT / x), '-o', str(o)], check=True, cwd=ROOT)
@@ -112,6 +134,9 @@ def main():
     for rel in (PASS, DRAW):
         d = OUT / ('base_' + Path(rel).stem); shutil.rmtree(d, ignore_errors=True); d.mkdir(parents=True)
         base_objs[rel] = compile_one(d, rel, src[rel], True)
+    run_store_order(src, base_objs)
+    if args.store_order_only:
+        return
     pos = run('positive', PASS, src[PASS], base_objs)
     if pos.returncode:
         red_exit('正对照没过', pos)
@@ -131,6 +156,24 @@ def main():
             raise SystemExit('%s：红在别处，期望含 %r\n%s' % (name, want, '\n'.join(reds[:6])))
         print('  %s：已拦住（红在「%s」）' % (name, want), flush=True)
     print('PASS: 通道里着色器写的先后（游戏屏障 + 前光栅写同址）共 %d 个变异体全部被单测拦住' % len(mutations))
+
+
+def run_store_order(src, base_objs):
+    mode = '--pass-store-order'
+    pos = run('positive', PASS, src[PASS], base_objs, mode)
+    if pos.returncode:
+        red_exit('存储访问快路正对照没过', pos)
+    print(pos.stdout.strip(), flush=True)
+    print('【负对照开始】', flush=True)
+    for i, (name, target, old, new, tag) in enumerate(store_mutations):
+        assert src[target].count(old) == 1, (name, '变异锚点')
+        r = run('store-m%d' % i, target, src[target].replace(old, new), base_objs, mode)
+        want = 'RED store-' + tag
+        if r.returncode != 1 or want not in r.stdout.splitlines():
+            red_exit(f'{name}：未命中 {want}', r)
+        print(f'  {name}：已拦住（红在 {want}）', flush=True)
+    print('【负对照结束】', flush=True)
+    print('PASS: 存储访问快路 %d 个负对照全部命中指定断言' % len(store_mutations), flush=True)
 
 
 main()

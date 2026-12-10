@@ -1878,8 +1878,8 @@ int rp_pass_sb_hit(uint64_t lo, uint64_t hi) {
     for (int i = 0; i < P.nsb; i++) if (lo < P.sb[i].hi && P.sb[i].lo < hi) return 1;
     return 0;
 }
-void rp_pass_sb_note(uint64_t lo, uint64_t hi) {
-    if (!P.open || lo >= hi || P.sb_over) return;
+static inline void sb_note_range(uint64_t lo, uint64_t hi) {
+    if (lo >= hi) return;
     for (int i = 0; i < P.nsb; i++) if (lo <= P.sb[i].hi && P.sb[i].lo <= hi) {   // 相交或首尾相接：并成一段
         if (lo < P.sb[i].lo) P.sb[i].lo = lo;
         if (hi > P.sb[i].hi) P.sb[i].hi = hi;
@@ -1887,6 +1887,21 @@ void rp_pass_sb_note(uint64_t lo, uint64_t hi) {
     }
     if (P.nsb == (int)(sizeof P.sb / sizeof P.sb[0])) { P.sb_over = 1; return; }
     P.sb[P.nsb].lo = lo; P.sb[P.nsb].hi = hi; P.nsb++;
+}
+void rp_pass_sb_note(uint64_t lo, uint64_t hi) {
+    if (!P.open || P.sb_over) return;
+    sb_note_range(lo, hi);
+}
+void rp_pass_sb_note_batch(const uint64_t *lo, const uint64_t *hi, int n) {
+    if (!P.open || P.sb_over || n <= 0) return;
+    for (int i = 0; i < n; i++) {
+#ifdef S2A_TEST_STORE_ORDER
+        void rp_test_store_note_range(void);
+        rp_test_store_note_range();
+#endif
+        sb_note_range(lo[i], hi[i]);
+        if (P.sb_over) break;
+    }
 }
 void rp_pass_order_split(nvn_gpu_cmd c) {
     rp_perf_add(RP_PERF_P_CUT_VSW, 1);
