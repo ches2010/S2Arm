@@ -11658,12 +11658,14 @@ void nvn_gpu_barrier(nvn_gpu_cmd ch, uint32_t nvn_bits) {
 
 #include "backend_vulkan_cold_guard.inc"
 #include "backend_vulkan_depth_blit.inc"
+#include "backend_vulkan_color_resolve.inc"
 #include "backend_vulkan_easu.inc"
 
 // 带缩放 / 换格式的贴图拷贝。源、目标都取视图的第一级第一层；区域按各自那一级的像素给。
-// 颜色采用原生 blit；同格式 D24S8/D32FS8 最近点缩放采用辅助绘制，不依赖深度 BLIT 格式位。
+// 单采样颜色采用原生 blit；多采样颜色变换和同格式 D24S8/D32FS8 最近点缩放采用辅助绘制。
 // 其它不支持的格式对报 UNSUPPORTED。sRGB 目标按 sRGB 编码（同颜色附件写入）。
-void nvn_gpu_blit(nvn_gpu_cmd ch, nvn_gpu_view sv, const NVNcopyRegion *sr, nvn_gpu_view dv, const NVNcopyRegion *dr, int linear) {
+static void blit_images(nvn_gpu_cmd ch, nvn_gpu_view sv, const NVNcopyRegion *sr,
+                        nvn_gpu_view dv, const NVNcopyRegion *dr, int linear, int color_msaa_transform) {
     struct nvn_gpu_cmd_s *c = ch;
     if (!c || !rc_is(c->sticky, NVN_GPU_OK)) return;
     if (c->in_pass) { set_sticky(c, NVN_GPU_E_ORDER, "传输操作在通道内"); return; }
@@ -11677,7 +11679,12 @@ void nvn_gpu_blit(nvn_gpu_cmd ch, nvn_gpu_view sv, const NVNcopyRegion *sr, nvn_
                            s->target == NVN_TEXTURE_TARGET_3D || d->target == NVN_TEXTURE_TARGET_3D)) {
         set_sticky(c, NVN_GPU_E_UNSUPPORTED, "blit：16 位打包换格式只支持退回源到不同图像的原生单采样二维颜色目标"); return;
     }
-    if (s->samples > 1 && d->samples == 1) {
+    if (color_msaa_transform && (s->samples <= 1 || d->samples != 1 ||
+        s->aspect != VK_IMAGE_ASPECT_COLOR_BIT || d->aspect != VK_IMAGE_ASPECT_COLOR_BIT)) {
+        set_sticky(c, NVN_GPU_E_UNSUPPORTED, "颜色 MSAA 拷贝需要多采样颜色源和单采样颜色目标");
+        return;
+    }
+    if (s->samples > 1 && d->samples == 1 && !color_msaa_transform) {
         if (nvn_vk_format_is_depth(s->format) || nvn_vk_format_is_depth(d->format)) {
             depth_resolve_msaa(c, sv, sr, dv, dr, linear);
             return;
@@ -11708,10 +11715,16 @@ void nvn_gpu_blit(nvn_gpu_cmd ch, nvn_gpu_view sv, const NVNcopyRegion *sr, nvn_
         return;
     }
     if (nvn_vk_format_is_depth(s->format) || nvn_vk_format_is_depth(d->format)) { depth_blit(c, sv, sr, dv, dr, linear); return; }
-    if (s->samples > 1 || d->samples > 1) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "blit：多重采样没接"); return; }
+    if (!color_msaa_transform && (s->samples > 1 || d->samples > 1)) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "blit：多重采样没接"); return; }
     { nvn_fmt_info a, b; int ai = nvn_fmt_info_of(s->nvn_format, &a) && (a.kind == NVN_FMT_UINT || a.kind == NVN_FMT_SINT), bi = nvn_fmt_info_of(d->nvn_format, &b) && (b.kind == NVN_FMT_UINT || b.kind == NVN_FMT_SINT);
       if (ai || bi) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "blit：整数格式没接"); return; } }
-    if (!packed_convert) {
+    if (color_msaa_transform) {
+        if (!sr->width || !sr->height || dr->width <= 0 || dr->height <= 0 || sr->depth != 1 || dr->depth != 1 ||
+            sr->zoffset || dr->zoffset || s->target == NVN_TEXTURE_TARGET_3D || d->target == NVN_TEXTURE_TARGET_3D) {
+            set_sticky(c, NVN_GPU_E_ARG, "颜色 MSAA 拷贝：需非空的单层二维区域");
+            return;
+        }
+    } else if (!packed_convert) {
         VkFormatProperties fs, fd; s2a_vk_format_properties(g.phys, s->format, &fs); s2a_vk_format_properties(g.phys, d->format, &fd);
         if (!(fs.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) || !(fd.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) ||
             (linear && !(fs.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT))) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "blit：设备不支持这对格式（%d → %d，线性 %d）", (int)s->format, (int)d->format, linear); return; }
@@ -11753,6 +11766,16 @@ void nvn_gpu_blit(nvn_gpu_cmd ch, nvn_gpu_view sv, const NVNcopyRegion *sr, nvn_
     if (flip_x) { int32_t x = ib.srcOffsets[0].x; ib.srcOffsets[0].x = ib.srcOffsets[1].x; ib.srcOffsets[1].x = x; }
     if (flip_y) { int32_t y = ib.srcOffsets[0].y; ib.srcOffsets[0].y = ib.srcOffsets[1].y; ib.srcOffsets[1].y = y; }
     ib.dstOffsets[0] = dof; ib.dstOffsets[1] = (VkOffset3D){dof.x + (int32_t)de.width, dof.y + (int32_t)de.height, 1};
+    if (color_msaa_transform) {
+        // 片元着色器以 32 位整数换算目标纹素中心，乘积必须能精确表示。
+        if ((2u * (uint64_t)de.width - 1u) * se.width > UINT32_MAX ||
+            (2u * (uint64_t)de.height - 1u) * se.height > UINT32_MAX) {
+            set_sticky(c, NVN_GPU_E_UNSUPPORTED, "颜色 MSAA 拷贝：缩放坐标超出范围");
+            return;
+        }
+        color_resolve_blit(c, sv, dv, &ib);
+        return;
+    }
     if (packed_convert) { packed16_blit_draw(c, sv, dv, &ib, linear != 0); return; }   // 打包退回源走采样绘制（不同图像，见上面的拒绝条件），屏障由它自己发
     full_barrier(c);
     image_barrier(c, s, src_layout);
@@ -11769,6 +11792,17 @@ void nvn_gpu_blit(nvn_gpu_cmd ch, nvn_gpu_view sv, const NVNcopyRegion *sr, nvn_
     }
     cmd_ref(c, s, REF_TEX);
     cmd_ref(c, d, REF_TEX);
+}
+
+void nvn_gpu_blit(nvn_gpu_cmd c, nvn_gpu_view sv, const NVNcopyRegion *sr,
+                  nvn_gpu_view dv, const NVNcopyRegion *dr, int linear) {
+    blit_images(c, sv, sr, dv, dr, linear, 0);
+}
+
+int nvn_gpu_blit_msaa_color(nvn_gpu_cmd c, nvn_gpu_view sv, const NVNcopyRegion *sr,
+                           nvn_gpu_view dv, const NVNcopyRegion *dr) {
+    blit_images(c, sv, sr, dv, dr, 0, 1);
+    return nvn_gpu_cmd_record_ok(c);
 }
 
 // 之后的绘制计入 slot，-1 停止。只在声明了 occlusion 的通道里；一个槽一段里只能开一次（Vulkan 的查询重置后只能用一回）。

@@ -159,6 +159,7 @@ SIG(nvn_gpu_copy_buf_tex, void (*)(nvn_gpu_cmd, nvn_gpu_buf, uint64_t, uint64_t,
 SIG(nvn_gpu_copy_tex_buf, void (*)(nvn_gpu_cmd, nvn_gpu_tex, uint32_t, uint32_t, const NVNcopyRegion *, nvn_gpu_buf, uint64_t, uint64_t, uint64_t));
 SIG(nvn_gpu_copy_tex, void (*)(nvn_gpu_cmd, nvn_gpu_tex, uint32_t, uint32_t, const NVNcopyRegion *, nvn_gpu_tex, uint32_t, uint32_t, const NVNcopyRegion *));
 SIG(nvn_gpu_blit, void (*)(nvn_gpu_cmd, nvn_gpu_view, const NVNcopyRegion *, nvn_gpu_view, const NVNcopyRegion *, int));
+SIG(nvn_gpu_blit_msaa_color, int (*)(nvn_gpu_cmd, nvn_gpu_view, const NVNcopyRegion *, nvn_gpu_view, const NVNcopyRegion *));
 SIG(nvn_gpu_cmd_keep_clear_view, int (*)(nvn_gpu_cmd, nvn_gpu_view));
 SIG(nvn_gpu_clear_kept_view, void (*)(nvn_gpu_cmd, nvn_gpu_view, const float *, const uint32_t *, int));
 SIG(nvn_gpu_clear_kept_batch, void (*)(nvn_gpu_cmd, const nvn_gpu_kept_clear *, unsigned));

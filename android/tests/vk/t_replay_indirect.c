@@ -361,15 +361,21 @@ static void run_land_noresync(struct s2a_vk_device *d, const char *dir, int enab
  GPU(nvn_gpu_close(5000000000ull,&err));
 }
 #include "mirror_blit_test.h"
+#include "t2t_msaa_test.h"
 int main(int argc,char **argv) {
  int depth_only=argc==3&&!strcmp(argv[2],"--depth-only");
  int hoist_only=(argc==3&&!strcmp(argv[2],"--hoist-only"))||(argc==2&&getenv("S2A_REPLAY_INDIRECT_HOIST_ONLY"));   // 只跑通道级批量拷五例（变异负控用）
  int mirror_only=argc==3&&!strcmp(argv[2],"--mirror-only");
+ int msaa_only=argc==2&&getenv("S2A_REPLAY_T2T_MSAA_ONLY");
  if(argc!=2&&!depth_only&&!mirror_only&&!hoist_only)return 2;
  struct s2a_vk_device d;char why[256];
  if(s2a_vk_device_create(&d,why,sizeof why)){fprintf(stderr,"%s\n",why);return 2;}
  if(hoist_only){for(int m=0;m<5;m++)run_hoist(&d,argv[1],m);REQUIRE(!s2a_vk_device_destroy(&d,1));printf("binst-hoist only: pixel-failures%u\n",failures);return failures?1:0;}
  if(mirror_only){run_color_mirror(&d);REQUIRE(!s2a_vk_device_destroy(&d,1));return 0;}
+ if(msaa_only){
+  run_t2t_msaa(&d,argv[1]);
+  REQUIRE(!s2a_vk_device_destroy(&d,1));return failures?1:0;
+ }
  if(!depth_only){
   for(int enabled=0;enabled<2;enabled++)run_land_noresync(&d,argv[1],enabled);
   for(int m=0;m<5;m++)run_hoist(&d,argv[1],m);   // 通道级批量拷（rp_draw.c nvk_binst_hoist）
@@ -380,7 +386,7 @@ int main(int argc,char **argv) {
   run_front_origin(&d,argv[1]);
  }
  run_depth_copy(&d);
- if(!depth_only)run_color_mirror(&d);
+ if(!depth_only){run_color_mirror(&d);run_t2t_msaa(&d,argv[1]);}
  uint64_t dq=nvn_vk_dbg_dq_recs();REQUIRE(getenv("S2A_REPLAY_INDIRECT_DQ")?dq>0:dq==0);
  printf("DQ records=%llu\n",(unsigned long long)dq);REQUIRE(!s2a_vk_device_destroy(&d,1));
  if(depth_only)puts("real depth-copy only: 4 format/subresource cases passed");

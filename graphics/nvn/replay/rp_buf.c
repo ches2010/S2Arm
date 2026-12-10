@@ -1433,8 +1433,11 @@ void rp_op_copy_b2t(nvn_gpu_cmd c, const p_copy_b2t *o, const void *rec) {
     rp_tex_mark_gpu_written(t);   // 这张贴图的内容从此不再从它自己的存储重传
 }
 
+// 弱链接[replay]：nvn_gpu_blit_msaa_color
+#pragma weak nvn_gpu_blit_msaa_color
+
 // 贴图 → 贴图的拷贝（nvn_mtl.m copy_t2t_ @14049）。源 / 目标各按自己视图的级与起始层；同尺寸、同格式、不镜像的逐层直接拷（三维的一次拷若干片）；
-// 降采样记录（DM_COPY_RESOLVE）在两边采样数、格式、尺寸都相同时就是整张拷贝。缩放、换格式、镜像、多重采样解析：iOS 是画出来 / 解析出来的，这里还没接，分开记账。
+// 降采样记录（DM_COPY_RESOLVE）单独处理。普通二维颜色拷贝的缩放、换格式、镜像由后端执行，多重采样颜色源先逐纹素平均。
 void rp_op_copy_t2t(nvn_gpu_cmd c, const p_copy_t2t *o, const void *rec) {
     const tex_t *s = o->src, *d = o->dst; if (!s || !d || !c) return;
     // 内部分辨率（rp_rscale.h）：S1 不做两边比例不同的缩放拷贝，碰到缩放存储先把它换回原尺寸（通道已由回放循环收掉；关着时一句返回）
@@ -1514,12 +1517,26 @@ void rp_op_copy_t2t(nvn_gpu_cmd c, const p_copy_t2t *o, const void *rec) {
         int mirror = o->flags & (NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT);
         if ((o->flags & NVN_COPY_FLAGS_MIRROR_Z_BIT) || (mirror && s->serial == d->serial)) { nvn_unimpl("tex", "t2t_mirror", rec); return; }
         if (mirror || sr.width != dr.width || sr.height != dr.height || sfmt != dfmt) {
-            // 缩放 / 换格式：二维、单层、单采样。颜色走原生 blit；同格式 D24S8/D32FS8 最近点缩放由后端能力位声明。
-            nvn_fmt_info fa, fb; int ia = !nvn_fmt_info_of((uint32_t)sfmt, &fa) || fa.kind == NVN_FMT_UINT || fa.kind == NVN_FMT_SINT || fa.depth || fa.stencil;
+            // 缩放 / 换格式：二维、单层。单采样颜色走原生 blit，多采样颜色源走辅助绘制。
+            // 同格式 D24S8/D32FS8 最近点缩放由后端能力位声明。
+            nvn_fmt_info fa = {0}, fb = {0}; int ia = !nvn_fmt_info_of((uint32_t)sfmt, &fa) || fa.kind == NVN_FMT_UINT || fa.kind == NVN_FMT_SINT || fa.depth || fa.stencil;
             int ib = !nvn_fmt_info_of((uint32_t)dfmt, &fb) || fb.kind == NVN_FMT_UINT || fb.kind == NVN_FMT_SINT || fb.depth || fb.stencil;
             int depth_pair = sfmt == dfmt && sfmt == s->d.format && dfmt == d->d.format &&
                 (sfmt == NVN_FORMAT_DEPTH24_STENCIL8 || sfmt == NVN_FORMAT_DEPTH32F_STENCIL8) && !mirror && !(o->flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT);
-            if (s3 || d3 || nz != 1 || dnz != 1 || s->d.samples > 1 || d->d.samples > 1 || ((ia || ib) && !depth_pair)) { nvn_unimpl("tex", mirror ? "t2t_mirror" : sfmt != dfmt ? "t2t_format_change" : "t2t_scaled", rec); return; }
+            const int msaa_color = s->d.samples > 1 && d->d.samples <= 1 && !ia && !ib &&
+                fa.bw == 1 && fa.bh == 1 && fb.bw == 1 && fb.bh == 1 &&
+                sfmt == s->d.format && dfmt == d->d.format;
+            if (s3 || d3 || nz != 1 || dnz != 1 || (s->d.samples > 1 && (!msaa_color || !nvn_gpu_blit_msaa_color)) ||
+                d->d.samples > 1 || ((ia || ib) && !depth_pair)) {
+                nvn_unimpl("tex", mirror ? "t2t_mirror" : sfmt != dfmt ? "t2t_format_change" : "t2t_scaled", rec);
+                return;
+            }
+            if (msaa_color && (sr.zoffset < 0 || dr.zoffset < 0 || sr.depth < 0 || dr.depth < 0 ||
+                (uint64_t)sz0 + (uint32_t)sr.zoffset > INT32_MAX ||
+                (uint64_t)dz0 + (uint32_t)dr.zoffset > INT32_MAX)) {
+                nvn_unimpl("tex", "t2t_msaa_layer", rec);
+                return;
+            }
             nvn_gpu_caps caps; nvn_gpu_caps_get(&caps);
             if (depth_pair ? !(caps.caps & NVN_GPU_CAP_BLIT_DEPTH_STENCIL) : !(caps.caps & NVN_GPU_CAP_BLIT_SCALED)) {
                 nvn_unimpl("tex", mirror ? "t2t_mirror" : depth_pair ? "t2t_scaled" : "t2t_scaled_no_native_blit", rec); return;
@@ -1541,9 +1558,13 @@ void rp_op_copy_t2t(nvn_gpu_cmd c, const p_copy_t2t *o, const void *rec) {
             // Ryujinx ExtentsToOffset3D 同样保留两端次序：镜像沿源矩形反向行走。
             if (mirror & NVN_COPY_FLAGS_MIRROR_X_BIT) { a.xoffset += a.width; a.width = -a.width; }
             if (mirror & NVN_COPY_FLAGS_MIRROR_Y_BIT) { a.yoffset += a.height; a.height = -a.height; }
-            nvn_gpu_blit(c, gv, &a, hv, &b, (o->flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) != 0);
+            int written = 1;
+            if (msaa_color)
+                written = nvn_gpu_blit_msaa_color(c, gv, &a, hv, &b);
+            else
+                nvn_gpu_blit(c, gv, &a, hv, &b, (o->flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) != 0);
             rp_view_pin_end();
-            rp_tex_mark_gpu_written(d);
+            if (written) rp_tex_mark_gpu_written(d);
             return;
         }
         if (nz != dnz) { nvn_unimpl("tex", "t2t_scaled", rec); return; }
