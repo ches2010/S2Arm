@@ -89,7 +89,7 @@ def main():
         assert identity.read_bytes() == bytes.fromhex((ROOT/'android/tests/golden/fill_facts_identity.hex').read_text(encoding='ascii'))
         return 0
 
-    if sys.argv[1:] == ['--lp-prepared']:
+    if sys.argv[1:] in (['--lp-prepared'], ['--lp-prepared-plain']):
         cases = [('scalar', 'sampler2D tex', '', 'texture(tex, uv)'),
                  ('array', 'sampler2D tex[2]', '', 'texture(tex[int(gl_FragCoord.x) & 1], uv)'),
                  ('alias', 'sampler2D tex', 'layout(set=0,binding=10) uniform sampler2D aliasTex;',
@@ -112,17 +112,46 @@ void main() {{
                 'glslangValidator', '-V', '--target-env', 'vulkan1.1']
             subprocess.run([*command, str(glsl), '-o', str(spv)], check=True)
             fixtures.append((str(spv), shape))
-        flags = ['-fsanitize=address,undefined']
-        first = run('libpack-prepared', original, args=('--lp-prepared',), extra_flags=flags)
+        sanitized = sys.argv[1:] == ['--lp-prepared']
+        flags = ['-DS2A_TEST_LP_PREPARED']
+        if sanitized:
+            flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
+        unit = ROOT / 'android/tests/lp_prepared_facts_test.c'
+        name = 'libpack-prepared' if sanitized else 'libpack-prepared-plain'
+        first = run(name, unit, args=('--lp-prepared',), extra_flags=flags)
         results = [first]
-        arms = [('--lp-prepared-off',), *(('--lp-prepared', *fixture) for fixture in fixtures)]
+        arms = [('--lp-prepared-off',), ('--lp-prepared-facts',),
+                *(('--lp-prepared', *fixture) for fixture in fixtures)]
         for args in arms:
-            results.append(subprocess.run([str(out / 'libpack-prepared'), *args],
+            results.append(subprocess.run([str(out / name), *args],
                                           capture_output=True, text=True, timeout=30))
         for result in results:
             print(result.stdout, end='')
             print(result.stderr, end='', file=sys.stderr)
-        return int(any(result.returncode for result in results))
+        if any(result.returncode for result in results):
+            return 1
+        if not sanitized:
+            return 0
+
+        source = original.read_text()
+        variants = [
+            ('one-class', '    return fi.kind == NVN_FMT_UINT ? 2 : fi.kind == NVN_FMT_SINT ? 3 : 1;',
+             '    return 1;', 'prepared rejects cross-class R8Unorm -> R8Uint'),
+            ('skip-class-comparison', ' || memcmp(p->num_class, num_class, sizeof num_class)',
+             '', 'prepared rejects cross-class R8Uint -> R16Sint'),
+        ]
+        for variant, before, after, assertion in variants:
+            assert source.count(before) == 1, (variant, 'mutation anchor')
+            mutated = out / f'prepared-{variant}.c'
+            mutated.write_text(source.replace(before, after))
+            result = run(f'prepared-{variant}', unit, args=('--lp-prepared-facts',),
+                         extra_flags=(*flags, f'-DLP_PREPARED_SHADER_SOURCE="{mutated}"'))
+            assert result.returncode == 1 and f'FAIL: {assertion}' in result.stderr, (
+                variant, result.returncode, result.stdout, result.stderr)
+            assert 'AddressSanitizer' not in result.stderr and 'runtime error:' not in result.stderr, result.stderr
+            print(f'{variant}: expected assertion failure: {assertion}')
+        print(f'PASS: {len(variants)} prepared numeric negative controls')
+        return 0
 
     if sys.argv[1:] == ['--fu-reflection']:
         import base64
@@ -989,7 +1018,7 @@ void main() {{
         print(f'PASS: {len(changes)} negative controls')
         return 0
     if sys.argv[1:]:
-        raise ValueError('usage: nvk_shader_pool_test.py [--withdraw | --fact-wide-mutants | --gs-libpack-mutants | --lp-prepared | --cs-libpack-mutants | --lp-gate-mutants | --compute-warm-mutants | --diag-mutants | --live-compile-mutants | --graphics-image-mutants | --cs-ubo-sampler-mutants]'
+        raise ValueError('usage: nvk_shader_pool_test.py [--withdraw | --fact-wide-mutants | --gs-libpack-mutants | --lp-prepared | --lp-prepared-plain | --cs-libpack-mutants | --lp-gate-mutants | --compute-warm-mutants | --diag-mutants | --live-compile-mutants | --graphics-image-mutants | --cs-ubo-sampler-mutants]'
                          '（其余参数是 gs_compiler_chain_test.py / tbuf_compiler_chain_test.py 的子命令）')
     # 存储图像的声明（数值类 + SPIR-V Image Format）落程序记录：生产 sampled_decl，手搭 SPIR-V
     exe = out/'image-decl'

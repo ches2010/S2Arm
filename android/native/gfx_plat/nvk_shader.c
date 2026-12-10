@@ -220,7 +220,7 @@ struct lp_prepared {
     struct s2a_frag_outputs outputs;
     uint8_t outputs_unknown;
     uint8_t source_key[32];
-    uint16_t formats[2][32];
+    uint8_t num_class[2][32];
     uint64_t epoch, session, generation;
     size_t bytes;
 };
@@ -1814,9 +1814,20 @@ static void lp_prepare_source_key(struct lp_prepare *q, const struct s2a_libpack
     s2a_sha256_final(&h, q->source_key);
 }
 
-// 只核 SPIR-V 和绑定表共同证明的组合槽。对实际读取的槽，目标与归一化必须对得上，
-// 格式首版逐项保留；库件原有的数值类检查在每个完整身份上照跑。
-static int lp_prepare_texture_facts(const struct rp_prog *p, const struct facts *f, uint16_t formats[2][32]) {
+// 0 无法证明；1 Float（含显式 Unknown），2 Uint，3 Sint。与取库数值校验共用。
+static uint8_t lp_sampled_num_class(const char *format) {
+    uint16_t index;
+    uint32_t nvn;
+    if (s2a_nvn_texture_format_index(format, &index) || s2a_nvn_texture_format_at(index, &nvn, NULL)) return 0;
+    if (nvn == S2A_NVN_FORMAT_UNKNOWN) return 1;
+    nvn_fmt_info fi;
+    if (!nvn_fmt_info_of(nvn, &fi)) return 0;
+    return fi.kind == NVN_FMT_UINT ? 2 : fi.kind == NVN_FMT_SINT ? 3 : 1;
+}
+
+// 只核 SPIR-V 和绑定表共同证明的组合槽。格式只影响采样数值类，未用槽留 0。
+// 克隆后的每个完整身份仍核对声明、贴图数值类和颜色输出。
+static int lp_prepare_texture_facts(const struct rp_prog *p, const struct facts *f, uint8_t num_class[2][32]) {
     static const char *const targets[] = {
         [NVN_TEXTURE_TARGET_1D + 1] = "1d", [NVN_TEXTURE_TARGET_2D + 1] = "2d",
         [NVN_TEXTURE_TARGET_3D + 1] = "3d", [NVN_TEXTURE_TARGET_CUBEMAP + 1] = "cube",
@@ -1827,7 +1838,7 @@ static int lp_prepare_texture_facts(const struct rp_prog *p, const struct facts 
             const nvn_gpu_layout_ent *b = &p->ent[st][i];
             if (b->src_kind != NVN_RB_TEX) continue;
             unsigned slot = b->src_reg, target = p->dtt[st][i];
-            if (slot >= 32 || formats[st][slot] || target >= sizeof targets / sizeof targets[0] ||
+            if (slot >= 32 || num_class[st][slot] || target >= sizeof targets / sizeof targets[0] ||
                 !targets[target]) return 0;
             const struct s2a_compile_texture_src *found = NULL;
             for (int j = 0; j < f->ntex; j++) {
@@ -1836,11 +1847,11 @@ static int lp_prepare_texture_facts(const struct rp_prog *p, const struct facts 
                 if (found) return 0;
                 found = t;
             }
-            uint16_t idx;
             if (!found || found->separate || found->is_buffer || !found->normalized ||
-                found->array_length != 1 || strcmp(found->sampler_type, targets[target]) ||
-                s2a_nvn_texture_format_index(found->format, &idx)) return 0;
-            formats[st][slot] = idx + 1;
+                found->array_length != 1 || strcmp(found->sampler_type, targets[target])) return 0;
+            const uint8_t cls = lp_sampled_num_class(found->format);
+            if (!cls) return 0;
+            num_class[st][slot] = cls;
         }
     }
     return 1;
@@ -1854,8 +1865,8 @@ static struct entry *lp_prepared_clone(struct lp_prepared *p, const struct lp_pr
         if (v->c1_bytes != p->prog.c1_len[st] ||
             (v->c1_bytes && (!v->c1 || memcmp(v->c1, p->prog.c1[st], v->c1_bytes)))) return NULL;
     }
-    uint16_t formats[2][32] = {{0}};
-    if (!lp_prepare_texture_facts(&p->prog, &s->f, formats) || memcmp(p->formats, formats, sizeof formats))
+    uint8_t num_class[2][32] = {{0}};
+    if (!lp_prepare_texture_facts(&p->prog, &s->f, num_class) || memcmp(p->num_class, num_class, sizeof num_class))
         return NULL;
 
     struct entry *e = calloc(1, sizeof *e);
@@ -1872,8 +1883,8 @@ static struct entry *lp_prepared_clone(struct lp_prepared *p, const struct lp_pr
 static void lp_prepared_publish(struct lp_prepare *q, struct entry *e) {
     if (!q->revision || !q->options.fixed || e->prog.cold) return;
     const struct work_snap *s = q->snap;
-    uint16_t formats[2][32] = {{0}};
-    if (!lp_prepare_texture_facts(&e->prog, &s->f, formats)) return;
+    uint8_t num_class[2][32] = {{0}};
+    if (!lp_prepare_texture_facts(&e->prog, &s->f, num_class)) return;
     size_t bytes = sizeof(struct lp_prepared);
     for (int st = 0; st < s->nst; st++) {
         if (s->views[st].c1_bytes != e->prog.c1_len[st]) return;
@@ -1892,7 +1903,7 @@ static void lp_prepared_publish(struct lp_prepare *q, struct entry *e) {
             p->outputs = e->outputs;
             p->outputs_unknown = e->outputs_unknown;
             memcpy(p->source_key, q->source_key, sizeof p->source_key);
-            memcpy(p->formats, formats, sizeof formats);
+            memcpy(p->num_class, num_class, sizeof num_class);
             p->epoch = s->epoch;
             p->session = s->pc.session;
             p->generation = s->pc.generation;
@@ -2501,20 +2512,10 @@ static int lib_sampled_numeric_ok(struct entry *e, const struct facts *f) {
                     format = t->format;
                 }
             }
-            if (!format) goto unproven;
-            // 请求生成器的 Format 枚举与 TextureFormat.GetComponentType 同源。
-            // 显式 Unknown（如 BC）按普通编译的 FP32；缺少该槽的事实则不采用库件。
-            uint16_t index;
-            uint32_t nvn;
-            if (s2a_nvn_texture_format_index(format, &index) ||
-                s2a_nvn_texture_format_at(index, &nvn, NULL)) goto unproven;
-            nvn_fmt_info fi;
-            int cls = 0;
-            if (nvn != S2A_NVN_FORMAT_UNKNOWN) {
-                if (!nvn_fmt_info_of(nvn, &fi)) goto unproven;
-                cls = fi.kind == NVN_FMT_UINT ? 1 : fi.kind == NVN_FMT_SINT ? 2 : 0;
-            }
-            if (cls != (rp_prog_dcls(p, st)[i] == 3 ? 0 : rp_prog_dcls(p, st)[i])) {
+            const uint8_t cls = lp_sampled_num_class(format);
+            if (!cls) goto unproven;
+            const uint8_t declared = rp_prog_dcls(p, st)[i];
+            if (cls != (declared == 3 ? 1 : declared + 1)) {
                 nvn_unimpl("shader", "lib_sampled_numeric_mismatch", NULL);
                 return 0;
             }

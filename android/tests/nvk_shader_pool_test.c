@@ -357,7 +357,9 @@ nvn_gpu_rc nvn_gpu_shader_load(const nvn_gpu_shader_src *s, nvn_gpu_shader *o, n
             fixture_fragment_outputs = out;
         }
 #endif
-        shader_load_count++; gs_loads[s->stage]++; gs_blob_bytes[s->stage] = s->bytes; *o = (nvn_gpu_shader)(uintptr_t)(s->stage + 1); return (nvn_gpu_rc){NVN_GPU_OK};
+        shader_load_count++; gs_loads[s->stage]++; gs_blob_bytes[s->stage] = s->bytes;
+        *o = (nvn_gpu_shader)(uintptr_t)(fixture_libpack_prepare ? shader_load_count : s->stage + 1);
+        return (nvn_gpu_rc){NVN_GPU_OK};
     }
     if (fake_array_count) { *o = (nvn_gpu_shader)(uintptr_t)1; return (nvn_gpu_rc){NVN_GPU_OK}; }
     if (fake_cs_success && s->stage == NVN_GPU_SH_CS) { cs_loads++; *o = (nvn_gpu_shader)(uintptr_t)7; return (nvn_gpu_rc){NVN_GPU_OK}; }
@@ -2235,6 +2237,10 @@ static void test_libpack_outputs(const uint8_t keys[3][8]) {
 #endif
 
 static const char *prepare_shape;
+#ifdef S2A_TEST_LP_PREPARED
+int lp_prepared_facts_test(void);
+int lp_prepared_test_equal(const struct rp_prog *seed, const struct rp_prog *clone);
+#endif
 static void test_prepared_fragment(const uint8_t alternate_vs[8]) {
     rp_shader_reset();
     rp_S.bser[2] = 0;
@@ -2266,6 +2272,28 @@ static void test_prepared_fragment(const uint8_t alternate_vs[8]) {
     CHECK(shader_load_count == 2 && compiler_calls == 0 && first->c1[0] &&
           first->c1[0] == second->c1[0] && first->c1[0][0] == 0x31,
           "scalar unused slot reuses stage load and the same immutable C1, loads=%d", shader_load_count);
+#ifdef S2A_TEST_LP_PREPARED
+    const uint32_t float_formats[] = {
+        NVN_FORMAT_R8, NVN_FORMAT_RGBA8SN, NVN_FORMAT_RGBA16F, NVN_FORMAT_RGBA_DXT1,
+        NVN_FORMAT_BPTC_UNORM, NVN_FORMAT_RGBA8_SRGB, NVN_FORMAT_DEPTH16,
+    };
+    const int float_start = shader_load_count;
+    for (unsigned i = 0; i < sizeof float_formats / sizeof float_formats[0]; i++) {
+        sampled_fixture_format = float_formats[i];
+        // BC1, BC7, sRGB and depth produce the same explicit Unknown fact.
+        // A new pool size forces another identity without changing the library key.
+        bind_pools(110 + i);
+        const int before = shader_load_count;
+        CHECK(!rp_shader_resolve(&q, &p) && p && p != second && p->lib_sourced &&
+              !memcmp(p->sh, second->sh, sizeof p->sh) && shader_load_count == before &&
+              lp_prepared_test_equal(second, p),
+              "same Float class reuses loaded program and outputs (NVN format %#x)", float_formats[i]);
+    }
+    printf("prepared Float format changes: %zu, additional stage loads=%d\n",
+           sizeof float_formats / sizeof float_formats[0], shader_load_count - float_start);
+    sampled_fixture_format = 0;
+    bind_pools(100);
+#endif
     CHECK(rp_shader_lib_reject(first) && first->lib_bad && !second->lib_bad,
           "backend rejection affects only its exact identity");
     CHECK(!rp_shader_resolve(&q, &p) && p == second && p->lib_sourced && compiler_calls == 0,
@@ -2276,7 +2304,7 @@ static void test_prepared_fragment(const uint8_t alternate_vs[8]) {
     rp_S.tex[1][7] = 79;
 
     for (unsigned signedness = 0; signedness < 2; signedness++) {
-        sampled_fixture_format = signedness ? NVN_FORMAT_RGBA8I : NVN_FORMAT_RGBA8UI;
+        sampled_fixture_format = signedness ? NVN_FORMAT_R16I : NVN_FORMAT_R8UI;
         const int calls = compiler_calls;
         CHECK(!rp_shader_resolve(&q, &p) && p && !p->lib_sourced && compiler_calls == calls + 1,
               "changed used slot float to %s reruns numeric admission", signedness ? "sint" : "uint");
@@ -3181,6 +3209,9 @@ int main(int argc, char **argv) {
         return gs_libpack_test(0, 0);
     }
     if (argc == 2 && !strcmp(argv[1], "--lp-numeric")) return gs_libpack_test(0, 1);
+#ifdef S2A_TEST_LP_PREPARED
+    if (argc == 2 && !strcmp(argv[1], "--lp-prepared-facts")) return lp_prepared_facts_test();
+#endif
     if (argc == 4 && !strcmp(argv[1], "--lp-prepared")) {
         fixture_libpack_prepare = 1;
         output_fixture_path = argv[2];
