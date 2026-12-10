@@ -118,6 +118,10 @@ void nvn_plat_safepoint(void);
 // 同上，另带「停驻前收尾」：真要停驻时平台先调 quiesce（回放把交给录制线程、还在读游戏内存的拷贝收回），再停驻。
 //   没有事务时不调 quiesce。可选：回放核心按弱符号调，平台没实现时退回 nvn_plat_safepoint。
 void nvn_plat_safepoint_quiesce(void (*quiesce)(void));
+#ifndef __cplusplus
+// 可选的进程常驻 epoch。0 表示当前不需进安全点；非零仍走带收尾的安全点。NULL 时逐条进安全点。
+const _Atomic unsigned *nvn_plat_safepoint_epoch_ptr(void);
+#endif
 // 宿主阻塞段：回放线程接下来一段只在驱动 / 宿主里（同步建管线、等后台建管线），不读写游戏内存。平台若有上面那种事务，
 //   这一段按已停下计、不等它回来（驱动编一条管线可以超过事务的等待预算）；end 时若事务还没结束，停到结束再返回。
 //   begin 之前调用方先把交给别的线程、还在读游戏内存的活收尾（同 quiesce）；两者之间不持回放核心以外的锁。

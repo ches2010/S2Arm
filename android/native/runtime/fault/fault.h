@@ -92,6 +92,10 @@ void s2a_android_guest_host_wait_end(void);
 void s2a_android_guest_host_safepoint(void);
 // 同上，真要停驻时先调 quiesce（把本线程交给其它宿主线程、仍在读客体内存的异步活做完），再停驻。quiesce 不得持 G / VM / tracker 锁。
 void s2a_android_guest_host_safepoint_quiesce(void (*quiesce)(void));
+#ifndef __cplusplus
+// 进程存活期间地址稳定。只读轮询；观察到事务仍须走带收尾的安全点。
+const _Atomic unsigned *s2a_android_guest_host_safepoint_epoch_ptr(void);
+#endif
 // 宿主参与者：不是客体线程、却在读客体内存的宿主线程（图形回放线程）。停世界的全体停稳要等它「空闲」或「已确认」。
 //   读客体内存前 busy（有事务就停到结束）、包边界 safepoint（有事务就确认并停驻）、读完 idle。卡住不确认时停世界按预算超时报红。
 struct s2a_host_participant { int busy; unsigned ack; const char *name; };   // busy / ack 只经 __atomic_*（seq_cst）读写；本头文件 C++ 也包含，不用 _Atomic

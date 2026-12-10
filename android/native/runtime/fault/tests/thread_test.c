@@ -141,7 +141,17 @@ static void *worker(void *arg){job=arg;thr_t*t=calloc(1,sizeof*t);job->thread=t;
     //   有的 C 库（如 musl）信号后自动续等不返回；屏蔽后只剩「登记安全等待」这一道，用例专测它
     else if(job->mode==12){atomic_store(&t->off_guest,1);sigset_t urg,old;sigemptyset(&urg);sigaddset(&urg,SIGURG);pthread_sigmask(SIG_BLOCK,&urg,&old);pthread_mutex_lock(&g_mm.mu);atomic_store(&g_mm_in,1);while(!atomic_load(&g_mm_go))__wrap_SystemNative_LowLevelMonitor_Wait(&g_mm);atomic_store(&g_mm_out,1);pthread_mutex_unlock(&g_mm.mu);pthread_sigmask(SIG_SETMASK,&old,NULL);s2a_core_enter();}
     else if(job->mode==6){while(!atomic_load(&job->release)){s2a_android_guest_host_safepoint();atomic_fetch_add(&job->count,1);}} // 宿主侧长工作：每圈过一次自愿安全点
-    else if(job->mode==7){while(!atomic_load(&job->release)){atomic_store(&g_rd_go,1);usleep(200);s2a_android_guest_host_safepoint_quiesce(quiesce_reader);atomic_fetch_add(&job->count,1);}atomic_store(&g_rd_go,0);} // 每圈交出一段读，过带收尾的安全点
+    else if (job->mode == 7) {
+        const _Atomic unsigned *epoch = s2a_android_guest_host_safepoint_epoch_ptr();
+        while (!atomic_load(&job->release)) {
+            atomic_store(&g_rd_go, 1);
+            usleep(200);
+            if (atomic_load_explicit(epoch, memory_order_relaxed))
+                s2a_android_guest_host_safepoint_quiesce(quiesce_reader);
+            atomic_fetch_add(&job->count, 1);
+        }
+        atomic_store(&g_rd_go, 0);
+    }
     else if(job->mode==8){while(!atomic_load(&job->release)){s2a_android_guest_host_safepoint_quiesce(quiesce_stuck);atomic_fetch_add(&job->count,1);usleep(100);}} // 收尾卡住
     else if(job->mode==9){pthread_mutex_lock(&g_tm);atomic_store(&g_tm_held,1);while(!atomic_load(&job->release)){s2a_android_guest_host_safepoint();atomic_fetch_add(&job->count,1);usleep(100);}atomic_store(&g_tm_held,0);pthread_mutex_unlock(&g_tm);}
     else if(job->mode==10){if(pthread_mutex_trylock(&g_tm)){s2a_android_guest_host_wait_begin();pthread_mutex_lock(&g_tm);s2a_android_guest_host_wait_end();}atomic_store(&g_tm_got,1);pthread_mutex_unlock(&g_tm);}
@@ -412,7 +422,8 @@ static int thread_modes(int argc,char**argv){setenv("S2A_CORES",argc>1&&!strcmp(
      atomic_store(&cb.release,1);WAITC(atomic_load(&g_cb_out),"unregistered compile finishes");until(&cb.phase,3);stop(&cb,cbt);}
     // 停驻前收尾：① 不带收尾的安全点停驻时，交出去的宿主读者照样在读（现有窗口：录制线程拷常量缓冲）；② 带收尾时停世界期间没有读者在读、事务结束后恢复；
     //   ③ 收尾卡住：本线程不确认，停世界按预算超时（不死锁），放开后线程照常前进。
-    {pthread_t rd;check(!pthread_create(&rd,NULL,async_reader,NULL),"async reader");
+    {check(s2a_android_guest_host_safepoint_epoch_ptr()==&android_vm_epoch,"safepoint poll observes the real writer epoch");
+     pthread_t rd;check(!pthread_create(&rd,NULL,async_reader,NULL),"async reader");
      struct job plain;pthread_t pl=start(&plain,6);atomic_store(&g_rd_go,1);WAITC(atomic_load(&g_rd_busy)==1,"async reader started");check(!s2a_android_guest_writers_begin(),"plain safepoint quiesces");usleep(3000);check(atomic_load(&g_rd_busy)==1,"plain safepoint leaves the async reader reading during the epoch");s2a_android_guest_writers_end();atomic_store(&g_rd_go,0);atomic_store(&plain.release,1);until(&plain.phase,3);stop(&plain,pl);
      struct job q;pthread_t qt=start(&q,7);usleep(3000);check(!s2a_android_guest_writers_begin(),"quiesce safepoint quiesces");for(int i=0;i<20;i++){check(atomic_load(&g_rd_busy)==0,"no async reader during the epoch");usleep(250);}before=atomic_load(&q.count);s2a_android_guest_writers_end();WAITC(atomic_load(&q.count)>before,"quiesce loop resumes after epoch");atomic_store(&q.release,1);until(&q.phase,3);stop(&q,qt);
      atomic_store(&g_q_release,0);struct job sq;pthread_t st=start(&sq,8);usleep(2000);check(s2a_android_guest_writers_begin()==ETIMEDOUT,"stuck quiesce times out the epoch");check(!atomic_load(&android_vm_epoch),"stuck quiesce cancel clears epoch");atomic_store(&g_q_release,1);before=atomic_load(&sq.count);WAITC(atomic_load(&sq.count)>before,"released quiesce loop continues");atomic_store(&sq.release,1);until(&sq.phase,3);stop(&sq,st);

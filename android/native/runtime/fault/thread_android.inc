@@ -836,6 +836,10 @@ void s2a_android_guest_host_safepoint_quiesce(void (*quiesce)(void)) {
     android_vm_barrier(thread);
 }
 
+const _Atomic unsigned *s2a_android_guest_host_safepoint_epoch_ptr(void) {
+    return &android_vm_epoch;
+}
+
 // Called only by gate.c's terminal shutdown park, never by a live native
 // callback. Once published this pthread may not access guest memory again.
 _Noreturn void s2a_android_guest_park_forever(void) {

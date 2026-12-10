@@ -71,6 +71,10 @@ extern void s2a_android_guest_host_safepoint_quiesce(void (*)(void)) __attribute
 void nvn_plat_safepoint_quiesce(void (*quiesce)(void)) {
     if (s2a_android_guest_host_safepoint_quiesce) s2a_android_guest_host_safepoint_quiesce(quiesce); else nvn_plat_safepoint();
 }
+extern const _Atomic unsigned *s2a_android_guest_host_safepoint_epoch_ptr(void) __attribute__((weak));
+const _Atomic unsigned *nvn_plat_safepoint_epoch_ptr(void) {
+    return s2a_android_guest_host_safepoint_epoch_ptr ? s2a_android_guest_host_safepoint_epoch_ptr() : NULL;
+}
 // 宿主阻塞段（nvn_plat.h）：驱动编管线时本线程登记安全等待，停世界不等它（驱动编一条计算管线可超过 2 秒的停稳预算，
 //   以前整局主动中止）；结束时撤销登记、有事务就停到事务结束。
 extern void s2a_android_guest_host_wait_begin(void) __attribute__((weak));

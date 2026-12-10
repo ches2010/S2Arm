@@ -154,6 +154,7 @@ static void fr_perf_project(int i, uint64_t v) {
 //   （含「进等待时已完成」与放行的那几次）。弱引用：宿主单测 / 鸿蒙不链帧日志。开关关着时函数里只判一次缓存标志。
 // 弱链接[replay]：nvn_vk_frame_log_fence_wait
 // 弱链接[replay]：nvn_plat_safepoint_quiesce
+// 弱链接[replay]：nvn_plat_safepoint_epoch_ptr
 // 弱链接[replay]：s2a_trace_begin
 // 弱链接[replay]：s2a_trace_end
 // 弱链接[replay]：s2a_trace_count
@@ -1365,7 +1366,12 @@ void s2a_rp_test_count_exit(uint32_t pending);
 // 待折清除持有本段保活的宿主视图、清除值与纹理描述副本，恢复后按命令顺序兑现。
 void nvn_plat_safepoint_quiesce(void (*quiesce)(void)) __attribute__((weak));
 static void replay_quiesce(void) { rp_ub_fill_fence(0, UINT64_MAX); }
-static void replay_safepoint(void) { if (nvn_plat_safepoint_quiesce) nvn_plat_safepoint_quiesce(replay_quiesce); else nvn_plat_safepoint(); }
+const _Atomic unsigned *nvn_plat_safepoint_epoch_ptr(void) __attribute__((weak));
+static const _Atomic unsigned replay_poll_each_record = 1;
+static __attribute__((noinline, cold)) void replay_safepoint(void) {
+    if (nvn_plat_safepoint_quiesce) nvn_plat_safepoint_quiesce(replay_quiesce);
+    else nvn_plat_safepoint();
+}
 
 // 未列出的命令可能观察先前写入，先兑现待清。
 static int tex_clear_can_cross(uint32_t op) {
@@ -1386,7 +1392,7 @@ static int tex_clear_can_cross(uint32_t op) {
     }
 }
 
-static uint64_t exec_list(const uint8_t *p) {
+static uint64_t exec_list(const uint8_t *p, const _Atomic unsigned *sp_ep) {
     struct rp_rec *const R = rp_rec_cur;
     hot_claim();
     static int inited; if (!inited) { inited = 1; rp_state_reset(); }
@@ -1407,7 +1413,10 @@ static uint64_t exec_list(const uint8_t *p) {
     const uint64_t t0 = timed ? now_ns() : 0;
     uint64_t draws = 0;   // 本层列表的绘制笔数：出口一次加到帧级账，不在每笔上做原子加
     for (;;) {
-        replay_safepoint();   // 一次提交可连续回放数秒：让平台的停世界事务在命令之间越过本线程（nvn_plat.h）
+        // 事务等本线程确认。非零才由原安全点获取事务状态、收尾并停驻。
+        if (__builtin_expect(atomic_load_explicit(sp_ep, memory_order_relaxed) != 0, 0))
+            goto safepoint;
+read_record:;
         op_hdr h; memcpy(&h, p, sizeof h);
         if (rec_bad(h)) {
             count_flush(R, &count_group, tm);
@@ -1442,7 +1451,7 @@ static uint64_t exec_list(const uint8_t *p) {
                     if (cyc) { nvn_unimpl("rec", "call_cycle_skipped", p); break; }
                 }
                 g_call_stack[g_ret_n] = t; g_ret_cont[g_ret_n] = p + h.size;
-                g_ret_n++; uint64_t sub = exec_list((const uint8_t *)(uintptr_t)t); g_ret_n--; g_ret_cont[g_ret_n] = NULL;
+                g_ret_n++; uint64_t sub = exec_list((const uint8_t *)(uintptr_t)t, sp_ep); g_ret_n--; g_ret_cont[g_ret_n] = NULL;
                 // 逐命令账：OP_CALL 只记这个记录自身的递归开销（取参数、压 / 弹一层），子列表里每条命令已经在子层各自记过；
                 // 记整段会把同一批命令算两遍（与帧级账那条是同一个毛病的两半）。t_cmd 在子列表开始前取、now 在它返回后取，
                 // 单调钟下 now - t_cmd 一定大于 sub，不会回绕。
@@ -1523,6 +1532,10 @@ static uint64_t exec_list(const uint8_t *p) {
             if (h.op == OP_DRAW || h.op == OP_DRAW_IDX) pf_add(RP_PERF_EXEC_DRAW_NS, dns); else { pf_add(RP_PERF_EXEC_OTHER_NS, dns); if (h.op < 64) __atomic_fetch_add(&g_op_ns[h.op], dns, __ATOMIC_RELAXED); }
         }
         p += h.size;
+        continue;
+safepoint:
+        replay_safepoint();
+        goto read_record;
     }
 out:
 #ifdef S2A_RP_EXEC_TEST_COUNT_EXIT
@@ -1695,7 +1708,12 @@ void rp_prefix_test_bind_sync(void *s) { g_test_sync_ref = (const sync_t *)s; }
 void rp_prefix_test_sync(uint64_t *published) { *published = 0; if (g_test_sync_ref) sync_published(g_test_sync_ref, published); }
 #endif
 
-void nvn_be_exec(const uint8_t *p) { rp_split_prescan(p); (void)exec_list(p); }
+void nvn_be_exec(const uint8_t *p) {
+    rp_split_prescan(p);
+    // 进程常驻的指针取一次，子列表沿用；缺实现的平台仍逐条回调。
+    const _Atomic unsigned *sp_ep = p && nvn_plat_safepoint_epoch_ptr ? nvn_plat_safepoint_epoch_ptr() : NULL;
+    (void)exec_list(p, sp_ep ? sp_ep : &replay_poll_each_record);
+}
 
 // 异步回放估算（docs/harmony/异步回放设计.md §4.1，只读、不改行为）：回放挪出游戏线程后游戏线程能空出多少。
 //   同一线程上一次提交返回 → 这一次提交开始的墙钟记作游戏自己的时间 gap（含游戏线程上的等待；超过 1 秒的当作空闲不计）。
