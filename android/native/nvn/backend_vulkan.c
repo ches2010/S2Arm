@@ -334,6 +334,7 @@ struct nvn_gpu_pipe_s {
     int8_t texel_binds;   // 有没有纹素缓冲类的绑定项：0 还没数，1 有，-1 没有（见 bind_descriptor_groups）
     uint32_t stage_nent[6];
     uint32_t stage_push_off[6], stage_push_bytes[6];
+    uint32_t hash;   // 配方散列，整表回退与扩容重排使用
     nvn_gpu_pipe_desc key;
     uint32_t actual_samples; // 主机实际管线样本数；key 保留请求以匹配预热与查找。
     uint8_t first_instance_zero; // 活跃顶点流用了非 1 的 Vulkan 实例除数，且设备只支持 firstInstance=0
@@ -347,8 +348,6 @@ struct nvn_gpu_pipe_s {
     uint8_t pd_prefrag;  // 顶点前各阶段（非片元）采样 / 读写图像或写存储：开着的通道里要先看「此前附件写」是否对顶点阶段可见（nvn_vk_pass_dep.h）
     uint8_t pd_store;    // 任一阶段写存储缓冲 / 存储图像（含变换反馈另记）：画完记一笔「图形存储写」
     struct nvn_gpu_pipe_s *cnext;
-    struct nvn_gpu_pipe_s *hnext;   // 图形管线的散列桶链（g_pipe_ht）
-    uint32_t hash;                  // 建管线时的 pipe_hash(描述)：查表先比它、相同才逐字段比（不碰 key 那一大块内存）；重排桶也用它
 };
 
 struct nvn_gpu_samp_s {
@@ -968,11 +967,17 @@ static void gmu_lock_rt(void) {
     __atomic_fetch_add(&g_gmu_wait_n, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_gmu_wait_ns, now_ns() - t0, __ATOMIC_RELAXED);
 }
-static uint64_t g_pl_ns, g_pl_n, g_pl_steps, g_pl_cmp;   // 取图形管线：命中查找的累计纳秒 / 次数 / 链上走过的条数 / 其中逐字段比了的条数
-// 图形管线的散列桶（见 pipe_hash）；持 g_mu。桶数 g_pipe_ht_n 是 2 的幂，管线数超过桶数就翻倍（装填因子 <= 1，见 pipe_ht_add）。
-// 原先桶数固定 PIPE_HT_N = 1024：世界场景里管线数是它的好几倍，真机读数「取管线查找」每次比 7.3 条（每条一次缓存未命中，0.83 微秒 / 次、每帧 487 次，#1130）。
-static struct nvn_gpu_pipe_s **g_pipe_ht;
+static uint64_t g_pl_ns, g_pl_n, g_pl_steps, g_pl_cmp;   // 命中查找的累计纳秒 / 次数 / 经过的条目数 / 逐字段比较次数
+// 持 g_mu。线性探测，散列先在紧邻的槽里比较；桶数为 2 的幂，正常装填率不超过一半。
+static struct pipe_ht_slot { struct nvn_gpu_pipe_s *p; uint32_t hash; } *g_pipe_ht;
 static uint32_t g_pipe_ht_n, g_pipe_cnt;
+
+static void pipe_ht_drop(void) {
+    free(g_pipe_ht);
+    g_pipe_ht = NULL;
+    g_pipe_ht_n = 0;
+    g_pipe_cnt = 0;
+}
 #define CPIPE_BUCKETS 1024u
 static struct nvn_gpu_pipe_s *g_cpipe_ht[CPIPE_BUCKETS];
 // ---- 驱动管线缓存（#822）：后端建的每条管线都带同一个 VkPipelineCache；会话收尾把驱动给的数据写进 open_desc.cache_dir，
@@ -3957,7 +3962,7 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     cold_guard_close();
     struct nvn_gpu_pipe_s *p = g.pipes;
     g.pipes = NULL;
-    free(g_pipe_ht); g_pipe_ht = NULL; g_pipe_ht_n = 0; g_pipe_cnt = 0;
+    pipe_ht_drop();
     memset(g_cpipe_ht, 0, sizeof g_cpipe_ht);
     while (p) {
         struct nvn_gpu_pipe_s *pn = p->all_next;
@@ -6114,28 +6119,38 @@ static uint32_t pipe_hash(const nvn_gpu_pipe_desc *d) {
     h ^= h >> 33; h *= 0xc4ceb9fe1a85ec53ull; h ^= h >> 33;
     return (uint32_t)(h ^ h >> 32);
 }
-// 登记一条图形管线进散列表（持 g_mu）：管线数超过桶数（装填因子 > 1）就把桶数翻倍，按各管线存下的散列重排；分配失败沿用旧表
-// （链变长；表一直建不出来时查找退回整表逐条比：慢，答案不变）。
-static int g_pipe_ht_test;   // 只给用例：1 = 查找一律整表逐条比，2 = 散列表分配当失败（走「表建不出来」的退路），4 = 起始桶数 16（多翻几次倍），8 = 只有增长时分配当失败（第一张表照常建）
+// 只给用例：1 = 强制整表查找，2 = 一律分配失败，4 = 起始 16 桶，8 = 只在增长时分配失败。
+static int g_pipe_ht_test;
+
+static void pipe_ht_insert(struct pipe_ht_slot *table, uint32_t n, struct nvn_gpu_pipe_s *p, uint32_t hash) {
+    const uint32_t mask = n - 1;
+    uint32_t at = hash & mask;
+    while (table[at].p) at = (at + 1) & mask;
+    table[at] = (struct pipe_ht_slot){p, hash};
+}
+
+// 持 g_mu，p 已挂到 g.pipes 头部。分配失败时只要还有空槽就沿用旧表，满后由总链兜底。
 static void pipe_ht_add(struct nvn_gpu_pipe_s *p) {
-    if (!g_pipe_ht_n || g_pipe_cnt + 1 > g_pipe_ht_n) {
-        const uint32_t n = g_pipe_ht_n ? g_pipe_ht_n * 2 : (g_pipe_ht_test & 4) ? 16u : PIPE_HT_N;
-        struct nvn_gpu_pipe_s **nt = ((g_pipe_ht_test & 2) || ((g_pipe_ht_test & 8) && g_pipe_ht_n)) ? NULL : calloc(n, sizeof *nt);
+    const uint32_t previous = g_pipe_cnt++;
+    if (g_pipe_cnt > g_pipe_ht_n / 2 && !(g_pipe_ht_test & 2) && !((g_pipe_ht_test & 8) && g_pipe_ht_n)) {
+        uint32_t n = g_pipe_ht_n ? g_pipe_ht_n : (g_pipe_ht_test & 4) ? 16u : PIPE_HT_N;
+        while (g_pipe_cnt > n / 2 && n <= UINT32_MAX / 2) n *= 2;
+        struct pipe_ht_slot *nt = g_pipe_cnt <= n / 2 ? calloc(n, sizeof *nt) : NULL;
         if (nt) {
-            for (uint32_t i = 0; i < g_pipe_ht_n; i++)
-                for (struct nvn_gpu_pipe_s *q = g_pipe_ht[i], *nx; q; q = nx) {
-                    nx = q->hnext;
-                    const uint32_t b = q->hash & (n - 1);
-                    q->hnext = nt[b]; nt[b] = q;
-                }
-            free(g_pipe_ht); g_pipe_ht = nt; g_pipe_ht_n = n;
+            if (previous > g_pipe_ht_n) {
+                // 旧表满后还有装进总链的图形管线。恢复分配时补齐这些条目，跳过同链中的计算管线。
+                for (struct nvn_gpu_pipe_s *q = p->all_next; q; q = q->all_next)
+                    if (!q->cshader) pipe_ht_insert(nt, n, q, q->hash);
+            } else {
+                for (uint32_t i = 0; i < g_pipe_ht_n; i++)
+                    if (g_pipe_ht[i].p) pipe_ht_insert(nt, n, g_pipe_ht[i].p, g_pipe_ht[i].hash);
+            }
+            free(g_pipe_ht);
+            g_pipe_ht = nt;
+            g_pipe_ht_n = n;
         }
     }
-    g_pipe_cnt++;
-    p->hnext = NULL;
-    if (!g_pipe_ht_n) return;
-    const uint32_t b = p->hash & (g_pipe_ht_n - 1);
-    p->hnext = g_pipe_ht[b]; g_pipe_ht[b] = p;
+    if (previous < g_pipe_ht_n) pipe_ht_insert(g_pipe_ht, g_pipe_ht_n, p, p->hash);
 }
 
 static int same_pipe_desc(const nvn_gpu_pipe_desc *a, const nvn_gpu_pipe_desc *b) {
@@ -6159,7 +6174,7 @@ static int same_pipe_desc(const nvn_gpu_pipe_desc *a, const nvn_gpu_pipe_desc *b
            a->poly.mode == b->poly.mode && a->poly.offset_en == b->poly.offset_en &&
            a->origin_ll == b->origin_ll && a->depth_clamp == b->depth_clamp;
 }
-// 用例读写（android/tests/vk）：stat 的 which：0 散列桶数、1 图形管线数、2 累计逐字段比了的条数、3 累计取管线命中次数、4 累计链上走过的条数；
+// 用例读写（android/tests/vk）：stat 的 which：0 散列桶数、1 图形管线数、2 累计逐字段比了的条数、3 累计取管线命中次数、4 累计探测过的条目数；
 // hash / same 是 pipe_hash / same_pipe_desc 的对外口子（「相等 ⇒ 散列相等」的性质用例用）；test_mode 的位见 g_pipe_ht_test。
 uint64_t nvn_vk_dbg_pipe_stat(int which) {
     switch (which) {
@@ -6285,26 +6300,47 @@ enum nvk_pipe_feedback_mode nvn_vk_pipe_creation_stats(struct nvk_pipe_creation_
 uint64_t nvn_gpu_pipe_warm_tag(nvn_gpu_pipe p) { return p ? __atomic_load_n(&((struct nvn_gpu_pipe_s *)p)->warm_tag, __ATOMIC_RELAXED) : 0; }
 void nvn_gpu_pipe_warm_tag_set(nvn_gpu_pipe p, uint64_t tag) { if (p) __atomic_store_n(&((struct nvn_gpu_pipe_s *)p)->warm_tag, tag, __ATOMIC_RELAXED); }
 
-// 缓存里按配方找一条图形管线（调用方持 g_mu）。散列只取描述里一部分字段（都是 same_pipe_desc 比的），
-// 相等与否仍由 same_pipe_desc 定。
+// 计数器只在 g_mu 下写。诊断读取仍用原子操作，不需要在写方做原子 RMW。
+static inline void pipe_stat_add_locked(uint64_t *counter, uint64_t value) {
+    __atomic_store_n(counter, __atomic_load_n(counter, __ATOMIC_RELAXED) + value, __ATOMIC_RELAXED);
+}
+
+// 缓存里按配方找一条图形管线（调用方持 g_mu），完整配方仍由 same_pipe_desc 判等。
 static struct nvn_gpu_pipe_s *pipe_find_locked(const nvn_gpu_pipe_desc *d) {
     const uint32_t ph = pipe_hash(d);
-    const int walk_all = !g_pipe_ht_n || (g_pipe_ht_test & 1);   // 表建不出来（内存不够）时退回整表逐条比：慢，答案不变
+    // 满表时保证能查到分配失败期间只进总链的管线；无表时也是这条退路。
+    const int walk_all = g_pipe_cnt >= g_pipe_ht_n || (g_pipe_ht_test & 1);
     // 计时只在会话打开时启用的 GPUTIME 档进行（#1130）。
     struct timespec lk0 = {0, 0}; if (g_draw_tm) clock_gettime(CLOCK_MONOTONIC, &lk0);
     uint32_t steps = 0, cmp = 0;
-    for (struct nvn_gpu_pipe_s *q = walk_all ? g.pipes : g_pipe_ht[ph & (g_pipe_ht_n - 1)]; q; q = walk_all ? q->all_next : q->hnext) {
-        steps++;
-        if (q->hash != ph) continue;   // 存下的散列不同一定不同：不去碰 q->key 那一大块（计算管线的 hash 恒为 0，整表逐条比时也靠它跳过）
-        cmp++;
-        if (same_pipe_desc(&q->key, d)) {
-            if (g_draw_tm) { struct timespec lk1; clock_gettime(CLOCK_MONOTONIC, &lk1);   // 诊断读数：查找这一段用了多久、走了多少条、逐字段比了多少条
-              __atomic_fetch_add(&g_pl_ns, (uint64_t)(lk1.tv_sec - lk0.tv_sec) * 1000000000ull + (uint64_t)lk1.tv_nsec - (uint64_t)lk0.tv_nsec, __ATOMIC_RELAXED); }
-            __atomic_fetch_add(&g_pl_n, 1, __ATOMIC_RELAXED); __atomic_fetch_add(&g_pl_steps, steps, __ATOMIC_RELAXED); __atomic_fetch_add(&g_pl_cmp, cmp, __ATOMIC_RELAXED);
-            return q;
+    struct nvn_gpu_pipe_s *hit = NULL;
+    if (walk_all) {
+        for (struct nvn_gpu_pipe_s *q = g.pipes; q; q = q->all_next) {
+            steps++;
+            if (q->hash != ph) continue;
+            cmp++;
+            if (same_pipe_desc(&q->key, d)) { hit = q; break; }
+        }
+    } else {
+        const uint32_t mask = g_pipe_ht_n - 1;
+        for (uint32_t at = ph & mask; ; at = (at + 1) & mask) {
+            const struct pipe_ht_slot *slot = &g_pipe_ht[at];
+            if (!slot->p) break;
+            steps++;
+            if (slot->hash != ph) continue;
+            cmp++;
+            if (same_pipe_desc(&slot->p->key, d)) { hit = slot->p; break; }
         }
     }
-    return NULL;
+    if (!hit) return NULL;
+    if (g_draw_tm) {
+        struct timespec lk1; clock_gettime(CLOCK_MONOTONIC, &lk1);
+        pipe_stat_add_locked(&g_pl_ns, (uint64_t)(lk1.tv_sec - lk0.tv_sec) * 1000000000ull + (uint64_t)lk1.tv_nsec - (uint64_t)lk0.tv_nsec);
+    }
+    pipe_stat_add_locked(&g_pl_n, 1);
+    pipe_stat_add_locked(&g_pl_steps, steps);
+    pipe_stat_add_locked(&g_pl_cmp, cmp);
+    return hit;
 }
 
 // ---- 配方级在途表（P1：同配方合并成一份创建，不同配方不互相排队）----
@@ -12643,7 +12679,7 @@ void nvn_gpu_vk_test_close_pipe_only(void) {
     g_open = 0;   // 之后 nvn_gpu_pipe_get / nvn_gpu_shader_load 入口按「会话关闭」拒收
     struct nvn_gpu_pipe_s *p = g.pipes;
     g.pipes = NULL;
-    if (g_pipe_ht) memset(g_pipe_ht, 0, g_pipe_ht_n * sizeof *g_pipe_ht);
+    pipe_ht_drop();
     memset(g_cpipe_ht, 0, sizeof g_cpipe_ht);
     struct nvn_gpu_shader_s *sh = g.shaders;
     g.shaders = NULL;

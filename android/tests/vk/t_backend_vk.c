@@ -10995,7 +10995,7 @@ static int error697_only(void) {
     s2a_vk_device_destroy(&g_dev,1);printf("E697 isolated failures=%d\n",g_fail);return g_fail?1:0;
 }
 
-// C205 图形管线散列表（#1130）：桶数随管线数增长（装填因子 <= 1，含起始 16 桶的多次翻倍）、增长重排后每条管线仍取得到、散列看得见 same_pipe_desc 比的每个字节 / 字段、
+// C205 图形管线散列表（#1130）：桶数随管线数增长（装填因子 <= 0.5，含起始 16 桶的多次翻倍）、增长重排后每条管线仍取得到、散列看得见 same_pipe_desc 比的每个字节 / 字段、
 // 「same_pipe_desc 相等 ⇒ 散列相等」、查表先比存下的散列（只有散列相同的才逐字段比）、整表逐条比与「表建不出来」两条退路的答案和散列表路相同。
 uint64_t nvn_vk_dbg_pipe_stat(int which);
 uint32_t nvn_vk_dbg_pipe_hash(const nvn_gpu_pipe_desc *d);
@@ -11087,7 +11087,7 @@ static void c205_pipe_ht(const char *dir) {
     CHECK(dup == 0, "C205：描述互不相同的管线期望指针互不相同 → 重复 %d 对", dup);
     const uint64_t nb = nvn_vk_dbg_pipe_stat(0), cnt = nvn_vk_dbg_pipe_stat(1);
     CHECK(cnt == C205_N, "C205：登记的图形管线数期望 %d → %llu", C205_N, (unsigned long long)cnt);
-    CHECK(nb >= cnt && !(nb & (nb - 1)) && nb >= 4096, "C205：桶数期望 >= 管线数、2 的幂、>= 4096（两次翻倍）→ 桶 %llu、管线 %llu", (unsigned long long)nb, (unsigned long long)cnt);
+    CHECK(nb >= 2 * cnt && !(nb & (nb - 1)) && nb >= 8192, "C205：桶数期望 >= 2×管线数、2 的幂、>= 8192→ 桶 %llu、管线 %llu", (unsigned long long)nb, (unsigned long long)cnt);
     // 2 再取一遍：每条都命中原来那一条（重排没丢节点），并读每次走过的条数与逐字段比的条数
     const uint64_t n0 = nvn_vk_dbg_pipe_stat(3), s0 = nvn_vk_dbg_pipe_stat(4), c0 = nvn_vk_dbg_pipe_stat(2);
     int miss = 0;
@@ -11096,7 +11096,7 @@ static void c205_pipe_ht(const char *dir) {
     const double avg = dn ? (double)ds_ / (double)dn : 0, cavg = dn ? (double)dc / (double)dn : 0;
     CHECK(miss == 0 && dn == C205_N, "C205：再取一遍期望全部命中原管线、命中 %d 次 → 没命中 %d、命中 %llu 次", C205_N, miss, (unsigned long long)dn);
     printf("C205：桶 %llu、管线 %llu；再取一遍每次走 %.2f 条、逐字段比 %.3f 条\n", (unsigned long long)nb, (unsigned long long)cnt, avg, cavg);
-    CHECK(avg <= 2.5, "C205：每次走过的条数期望 <= 2.5（装填因子 <= 1 + 散列看得见各字段）→ %.2f", avg);
+    CHECK(avg <= 2.5, "C205：每次走过的条数期望 <= 2.5（半满时线性探测）→ %.2f", avg);
     CHECK(cavg <= 1.01, "C205：每次逐字段比的条数期望 <= 1.01（先比存下的散列，散列相同的才碰 key）→ %.3f", cavg);
     // 3 退路一：表不可用时整表逐条比——每 7 条取一回，应当取到同一条；链很长，但先比存下的散列，逐字段比的条数仍约等于取的次数
     nvn_vk_dbg_pipe_test_mode(1);
@@ -11133,7 +11133,7 @@ done:
     free(d); free(pp); free(srt);
     nvn_gpu_shader_release(vs); nvn_gpu_shader_release(fs); free(vm); free(fm);
 }
-// 起始 16 桶（用例开关 4）、建 C205_NG = 700 条：每建一条核「桶数 >= 管线数、2 的幂」（16 → 1024 共翻倍 6 次，每次重排一遍所有桶）；建完再取一遍全部命中原管线
+// 起始 16 桶（用例开关 4）、建 C205_NG = 700 条：每建一条核「桶数 >= 2×管线数、2 的幂」（16 → 2048 共翻倍 7 次，每次重排一遍所有桶）；建完再取一遍全部命中原管线
 static void c205_pipe_grow(const char *dir) {
     nvn_gpu_shader vs = NULL, fs = NULL; void *vm = NULL, *fm = NULL;
     if (!load_shader_pair(dir, "tri3.vert", "solid_green.frag", NULL, NULL, &vs, &fs, &vm, &fm)) { CHECK(0, "C205 增长 读着色器"); return; }
@@ -11147,18 +11147,18 @@ static void c205_pipe_grow(const char *dir) {
         c205_desc(&base, i, &d);
         if (!OK(nvn_gpu_pipe_get(&d, NVN_GPU_PIPE_SYNC, &pp[i], &e)) || !pp[i]) bad++;
         const uint64_t nb = nvn_vk_dbg_pipe_stat(0), cnt = nvn_vk_dbg_pipe_stat(1);
-        if (cnt != (uint64_t)i + 1 || nb < cnt || (nb & (nb - 1)) || nb < 16) inv++;
+        if (cnt != (uint64_t)i + 1 || nb < 2 * cnt || (nb & (nb - 1)) || nb < 16) inv++;
     }
     nvn_vk_dbg_pipe_test_mode(0);
-    CHECK(bad == 0 && inv == 0, "C205 增长：建 %d 条、每建一条桶数期望 >= 管线数且为 2 的幂 → 建失败 %d、不符 %d 次", C205_NG, bad, inv);
-    CHECK(nvn_vk_dbg_pipe_stat(0) == 1024, "C205 增长：16 起翻倍到装得下 %d 条，期望 1024 桶 → %llu", C205_NG, (unsigned long long)nvn_vk_dbg_pipe_stat(0));
+    CHECK(bad == 0 && inv == 0, "C205 增长：建 %d 条、每建一条桶数期望 >= 2×管线数且为 2 的幂 → 建失败 %d、不符 %d 次", C205_NG, bad, inv);
+    CHECK(nvn_vk_dbg_pipe_stat(0) == 2048, "C205 增长：16 起翻倍到装得下 %d 条，期望 2048 桶 → %llu", C205_NG, (unsigned long long)nvn_vk_dbg_pipe_stat(0));
     for (int i = 0; i < C205_NG; i++) { c205_desc(&base, i, &d); nvn_gpu_pipe q = NULL; if (!OK(nvn_gpu_pipe_get(&d, NVN_GPU_PIPE_SYNC, &q, &e)) || q != pp[i]) miss++; }
-    CHECK(miss == 0, "C205 增长：翻倍 6 次重排后再取一遍期望全部命中原管线 → 没命中 %d / %d", miss, C205_NG);
+    CHECK(miss == 0, "C205 增长：翻倍 7 次重排后再取一遍期望全部命中原管线 → 没命中 %d / %d", miss, C205_NG);
 done:
     free(pp);
     nvn_gpu_shader_release(vs); nvn_gpu_shader_release(fs); free(vm); free(fm);
 }
-// 增长时分配失败（用例开关 4 | 8：起始 16 桶，第一张表照常建，之后每次增长的分配都失败）：沿用旧表、链变长，答案不变，桶数一直是 16
+// 增长时分配失败（用例开关 4 | 8：起始 16 桶，第一张表照常建，之后每次增长的分配都失败）：沿用旧表、满时走总链，答案不变，桶数一直是 16
 static void c205_pipe_growfail(const char *dir) {
     enum { NF = 100 };
     nvn_gpu_shader vs = NULL, fs = NULL; void *vm = NULL, *fm = NULL;
@@ -11172,6 +11172,13 @@ static void c205_pipe_growfail(const char *dir) {
     nvn_vk_dbg_pipe_test_mode(0);
     CHECK(bad == 0 && miss == 0, "C205 增长失败：建 %d 条、再取 %d 条期望全部成功且命中原管线 → 建失败 %d、没命中 %d", (int)NF, (int)NF, bad, miss);
     CHECK(nvn_vk_dbg_pipe_stat(0) == 16 && nvn_vk_dbg_pipe_stat(1) == NF, "C205 增长失败：增长分配失败时沿用旧表，桶数期望一直是 16、管线数 %d → 桶 %llu、管线 %llu", (int)NF, (unsigned long long)nvn_vk_dbg_pipe_stat(0), (unsigned long long)nvn_vk_dbg_pipe_stat(1));
+    c205_desc(&base, NF, &d);
+    nvn_gpu_pipe next = NULL;
+    CHECK(OK(nvn_gpu_pipe_get(&d, NVN_GPU_PIPE_SYNC, &next, &e)) && next && nvn_vk_dbg_pipe_stat(0) == 256,
+          "C205 恢复分配：建新管线并一次恢复到不超过半满，期望 256 桶 → %llu", (unsigned long long)nvn_vk_dbg_pipe_stat(0));
+    miss = 0;
+    for (int i = 0; i < NF; i++) { c205_desc(&base, i, &d); nvn_gpu_pipe q = NULL; if (!nvn_gpu_pipe_lookup(&d, &q) || q != pp[i]) miss++; }
+    CHECK(miss == 0, "C205 恢复分配：首次重排必须补回未索引的旧管线，没命中 %d / %d", miss, (int)NF);
     nvn_gpu_shader_release(vs); nvn_gpu_shader_release(fs); free(vm); free(fm);
 }
 // 退路二：散列表建不出来（分配失败）——查找退回整表逐条比，答案不变；桶数一直是 0
@@ -11204,6 +11211,7 @@ static void c205_all(const char *dir) {
     if (!open_backend()) { CHECK(0, "C205 退路二 open"); return; }
     c205_pipe_noht(dir);
     CHECK(OK(nvn_gpu_close(5000000000ull, &e)), "C205 退路二 close：%d %s", e.rc.code, e.why);
+    CHECK(nvn_vk_dbg_pipe_stat(0) == 0 && nvn_vk_dbg_pipe_stat(1) == 0, "C205 close 清空桶和管线计数");
     printf("C205 图形管线散列表：增长 / 多次翻倍 / 增长失败沿用旧表 / 逐字节逐字段 / 先比散列 / 两条退路已核对\n");
 }
 
