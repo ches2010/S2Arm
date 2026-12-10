@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "nvn_vk_warm_options.h"
+#include "nvn_vk_format.h"   // nvn_vattr_must_cpu_decode（旧配方含需 CPU 解码的顶点格式时跳过）
 #include "nvn_plat.h"     // nvn_plat_flag / nvn_plat_log
 #include "nvn_fmt_info.h"
 #include "rp_shader.h"    // struct rp_prog / rp_shader_prog_identity
@@ -877,6 +878,13 @@ int nvk_pipe_warm_build(const struct nvk_pipe_rec *rec) {
         goto out;
     }
     for (int st = 0; st < RP_PROG_STAGES; st++) pd.st[st].sh = prog->sh[st];
+    // 旧配方（本修复之前落盘的）顶点格式还是原始 UI2F/I2F：后端不再受理未解码的这类格式。
+    // 整条跳过即可——回放层首用时会走 CPU 解码现编并重新记一条新配方，不必为旧配方报红。
+    for (int i = 0; i < 16; i++) if (pd.attr[i].fmt && nvn_vattr_must_cpu_decode(pd.attr[i].fmt)) {
+        __atomic_fetch_add(&g.st.failed, 1, __ATOMIC_RELAXED);
+        pw_log(0, "管线预热：旧配方含需 CPU 解码的顶点格式 %#x，整条跳过（首用时现编）", (unsigned)pd.attr[i].fmt);
+        goto out;
+    }
     if (nvn_gpu_pipe_warm_scope) nvn_gpu_pipe_warm_scope(1);
     nvn_gpu_pipe pipe = NULL;
     nvn_gpu_err err = {0};

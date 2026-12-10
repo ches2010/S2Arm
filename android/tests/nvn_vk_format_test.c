@@ -399,6 +399,16 @@ int main(void) {
                                   {0.0f, 1.0f, 4294967296.0f, 16777220.0f}, 16, "RGBA32_UI2F" },
         { NVN_FORMAT_RGBA32_I2F,  {0xFF,0xFF,0xFF,0xFF, 0xFE,0xFF,0xFF,0xFF, 0xFD,0xFF,0xFF,0xFF, 0xFC,0xFF,0xFF,0xFF},
                                   {-1.0f, -2.0f, -3.0f, -4.0f}, 16, "RGBA32_I2F" },
+        // 8/16 位 UI2F/I2F：整数不归一化转 float（200 → 200.0，与 Metal vconv_i2f 同义）；
+        // DBXV2 矢量字形走的就是这条（±32 的覆盖值若按 SCALED 归一化会被压到 ±0.001）。
+        { NVN_FORMAT_R8_UI2F,     {200,0,0,0},           {200.0f, 0.0f, 0.0f, 1.0f}, 1, "R8_UI2F 200" },
+        { NVN_FORMAT_R8_I2F,      {0x80,0,0,0},          {-128.0f, 0.0f, 0.0f, 1.0f}, 1, "R8_I2F -128" },
+        { NVN_FORMAT_RG8_UI2F,    {10,20,0,0},           {10.0f, 20.0f, 0.0f, 1.0f}, 2, "RG8_UI2F" },
+        { NVN_FORMAT_R16_I2F,     {0xE0,0xFF,0,0},       {-32.0f, 0.0f, 0.0f, 1.0f}, 2, "R16_I2F -32" },
+        { NVN_FORMAT_RGBA16_UI2F, {0xFF,0xFF, 0x00,0x80, 0x01,0x00, 0x00,0x00},
+                                  {65535.0f, 32768.0f, 1.0f, 0.0f}, 8, "RGBA16_UI2F" },
+        { NVN_FORMAT_RGBA16_I2F,  {0xE0,0xFF, 0x20,0x00, 0x1F,0x00, 0x00,0x00},
+                                  {-32.0f, 32.0f, 31.0f, 0.0f}, 8, "RGBA16_I2F" },
     };
     for (unsigned i = 0; i < sizeof dec / sizeof dec[0]; i++) {
         float got[4] = {-1, -1, -1, -1};
@@ -413,16 +423,25 @@ int main(void) {
                got[0], got[1], got[2], got[3], ok ? "ok" : "FAIL");
         if (!ok) bad++;
     }
-    // must_cpu_decode：32 位 UI2F/I2F 8 项必须解码（无原生等价物），且每项都有解码实现；
-    // 其余格式（含 8/16 位 UI2F/I2F——原生 USCALED/SSCALED 已换算）不得标成必须解码。
+    // must_cpu_decode：全部 UI2F/I2F（0x51–0x68）必须解码。NVN 的 I2F 是整数不归一化转
+    // float（200 → 200.0，Metal vconv_i2f 同义），Vulkan USCALED/SSCALED 是归一化取数
+    // （200 → 200/65535），不等价——DBXV2 的 RGBA16_I2F 矢量字形覆盖值 ±32 被压成千分之一
+    // 而整字形消失（真机实测）。其余格式（含 RGB10A2_UI2F/I2F，其 SCALED_PACK32 语义一致）
+    // 不得标成必须解码。
     {
-        uint32_t must[] = { NVN_FORMAT_R32_UI2F, NVN_FORMAT_R32_I2F,
+        uint32_t must[] = { NVN_FORMAT_R8_UI2F, NVN_FORMAT_R8_I2F,
+                            NVN_FORMAT_R16_UI2F, NVN_FORMAT_R16_I2F,
+                            NVN_FORMAT_R32_UI2F, NVN_FORMAT_R32_I2F,
+                            NVN_FORMAT_RG8_UI2F, NVN_FORMAT_RG8_I2F,
+                            NVN_FORMAT_RG16_UI2F, NVN_FORMAT_RG16_I2F,
                             NVN_FORMAT_RG32_UI2F, NVN_FORMAT_RG32_I2F,
+                            NVN_FORMAT_RGB8_UI2F, NVN_FORMAT_RGB8_I2F,
+                            NVN_FORMAT_RGB16_UI2F, NVN_FORMAT_RGB16_I2F,
                             NVN_FORMAT_RGB32_UI2F, NVN_FORMAT_RGB32_I2F,
+                            NVN_FORMAT_RGBA8_UI2F, NVN_FORMAT_RGBA8_I2F,
+                            NVN_FORMAT_RGBA16_UI2F, NVN_FORMAT_RGBA16_I2F,
                             NVN_FORMAT_RGBA32_UI2F, NVN_FORMAT_RGBA32_I2F };
-        uint32_t native[] = { NVN_FORMAT_R8_UI2F, NVN_FORMAT_R8_I2F,
-                              NVN_FORMAT_RGBA16_UI2F, NVN_FORMAT_RGBA16_I2F,
-                              NVN_FORMAT_RGB10A2_UI2F, NVN_FORMAT_RGB10A2_I2F,
+        uint32_t native[] = { NVN_FORMAT_RGB10A2_UI2F, NVN_FORMAT_RGB10A2_I2F,
                               NVN_FORMAT_RGBA8, NVN_FORMAT_RGBA8_SRGB,
                               NVN_FORMAT_RGB565, NVN_FORMAT_BGRA8, NVN_FORMAT_RGB9E5F, 0xDEAD };
         for (unsigned i = 0; i < sizeof must / sizeof must[0]; i++) {
