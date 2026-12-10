@@ -207,5 +207,6 @@ int main(int argc, char **argv) {
         tests[i].test();
         nvn_gva_restore(NULL, 0);
     }
+    if (argc == 1) puts("✓ t_nvn_ga2ca_memo：全过");
     return 0;
 }
