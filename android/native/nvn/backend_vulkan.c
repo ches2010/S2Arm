@@ -8822,20 +8822,32 @@ static inline uint64_t dset_sig_mix(uint32_t binding, uint32_t elem) {
     x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
     return x ^ (x >> 31);
 }
+// 描述符保存偏移高位，绑定时给低位；两者之和是原偏移。
+static inline int write_dynamic_offset(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p,
+                                       const nvn_gpu_binding *b, const nvn_gpu_layout_ent *e, uint32_t base) {
+    const uint32_t di = base + b->elem;
+    if (e->set >= 4 || b->elem >= (e->count ? e->count : 1u) || di >= p->ndyn[e->set]) {
+        set_sticky(c, NVN_GPU_E_LAYOUT, "动态 UBO 绑定项 ent %u 的数组下标 %u 越界", b->ent, b->elem);
+        return 0;
+    }
+    c->dyn_off[e->set][di] = (uint32_t)(b->u.b.off & g_dyn_lo_mask);
+    return 1;
+}
+
 static int write_binds(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int st, uint32_t dirty,
                        const VkDescriptorSet *sets, VkWriteDescriptorSet *wr,
                        VkDescriptorImageInfo *ii, VkDescriptorBufferInfo *bi, uint64_t *sig) {
+    const uint32_t n = c->nbinds[st];
+    if (n && !p->stage_nent[st]) { set_sticky(c, NVN_GPU_E_LAYOUT, "阶段 %d 没有布局项却给了绑定", st); return -1; }
+    const nvn_gpu_layout_ent *const ents = p->stage_ents[st];
+    const int16_t *const sdyn = p->stage_dyn[st];
     int nw = 0;
-    for (uint32_t i = 0; i < c->nbinds[st]; i++) {
+    for (uint32_t i = 0; i < n; i++) {
         const nvn_gpu_binding *b = &c->binds[st][i].b;
-        if (!p->stage_nent[st]) { set_sticky(c, NVN_GPU_E_LAYOUT, "阶段 %d 没有布局项却给了绑定", st); return -1; }
-        const nvn_gpu_layout_ent *e = &p->stage_ents[st][b->ent];
-        const int dynb = p->stage_dyn[st] && p->stage_dyn[st][b->ent] >= 0;   // 动态 UBO（#1233）：描述符里放偏移的高 32 位（一般为 0），低 32 位记进 dyn_off、绑定时给；两者相加还是原偏移
-        if (dynb) {
-            const uint32_t di = (uint32_t)p->stage_dyn[st][b->ent] + b->elem;
-            if (e->set >= 4 || b->elem >= (e->count ? e->count : 1u) || di >= p->ndyn[e->set]) { set_sticky(c, NVN_GPU_E_LAYOUT, "动态 UBO 绑定项 ent %u 的数组下标 %u 越界", b->ent, b->elem); return -1; }
-            c->dyn_off[e->set][di] = (uint32_t)(b->u.b.off & g_dyn_lo_mask);
-        }
+        const nvn_gpu_layout_ent *e = &ents[b->ent];
+        const int di = sdyn && b->cls == NVN_GPU_RES_UBO ? sdyn[b->ent] : -1;
+        const int dynb = di >= 0;
+        if (dynb && !write_dynamic_offset(c, p, b, e, (uint32_t)di)) return -1;
         const int live = (int)(dirty >> e->set & 1u);
         if (!live && e->cls != NVN_GPU_RES_TBUF && e->cls != NVN_GPU_RES_IMAGE_TBUF) continue;
         VkWriteDescriptorSet *w = &wr[nw];
@@ -8947,7 +8959,7 @@ static int write_binds(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, 
 // 带整池数组的组的键：各池绑定（绑定号, 池快照序号）的两路无序混合和（进段内备忘 / 回收的键）；own = 这一组里按（阶段, 条目）顺序遇到的第一张池快照（NULL = 这一组没有池绑定）。
 struct pool_set_info { uint64_t k1, k2, prior_k1, prior_k2; nvn_gpu_pool_table own; int delta; };
 enum { POOL_SET_FULL, POOL_SET_EXACT, POOL_SET_DELTA };
-static int pool_set_mask(struct nvn_gpu_cmd_s *, const struct nvn_gpu_pipe_s *, int, uint32_t *, struct pool_set_info *);
+static __attribute__((noinline)) int pool_set_mask(struct nvn_gpu_cmd_s *, const struct nvn_gpu_pipe_s *, int, uint32_t *, struct pool_set_info *);
 static int pool_alloc_set(struct nvn_gpu_cmd_s *, const struct nvn_gpu_pipe_s *, uint32_t, VkDescriptorSet *);
 static int pool_write_sets(struct nvn_gpu_cmd_s *, const struct nvn_gpu_pipe_s *, int, uint32_t, uint32_t);
 static void pool_write_delta(struct nvn_gpu_cmd_s *, const struct nvn_gpu_pipe_s *, int, uint32_t);
@@ -8958,31 +8970,35 @@ static int prs_plan(struct nvn_gpu_cmd_s *, const struct nvn_gpu_pipe_s *, int, 
 static int prs_take(struct nvn_gpu_cmd_s *, const struct nvn_gpu_pipe_s *, uint32_t, uint64_t, const struct pool_set_info *, VkDescriptorSet *, int *, uint32_t *);
 static void prs_mark(struct nvn_gpu_cmd_s *, uint32_t, const struct pool_set_info *);
 static int prs_apply(struct nvn_gpu_cmd_s *, const struct prs_plan *, uint32_t, const uint32_t *);
-// 脏组分配新对象，不能更新前一笔已经引用的组；跨阶段共用同一组时写全组。
-static int bind_descriptor_groups(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int compute) {
-    const uint8_t point = compute ? 2 : 1;
-    if (c->desc_layout != p->layout || c->desc_point != point) {
-        c->desc_layout = p->layout; c->desc_point = point; c->desc_dirty = 0xfu;
-        memset(c->desc_sets, 0, sizeof c->desc_sets);
-        memset(c->dyn_off, 0, sizeof c->dyn_off); c->dyn_dirty = 0;   // 换了布局全部重写重绑，动态偏移在下面从 binds 里重算
-    } else {
-        c->desc_dirty |= feedback_desc_dirty(c);
+static void bind_current_descriptor_sets(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int compute) {
+    uint32_t offs[32], no = 0;   // 动态偏移按（组号、组内动态序号）拼接，重绑时所有组一起给出。
+    if (p->dyn_all) for (uint32_t s = 0; s < p->nset && s < 4; s++) for (uint32_t k = 0; k < p->ndyn[s]; k++) offs[no++] = c->dyn_off[s][k];
+    vkCmdBindDescriptorSets(c->cb, compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            p->layout, 0, p->nset, c->desc_sets, no, no ? offs : NULL);
+}
+
+static int update_dynamic_offsets(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int compute) {
+    for (int st = compute ? NVN_GPU_SH_CS : 0; st < (compute ? NVN_GPU_SH_CS + 1 : 5); st++) {
+        const uint32_t n = c->nbinds[st];
+        if (!n) continue;
+        if (!p->stage_nent[st]) { set_sticky(c, NVN_GPU_E_LAYOUT, "阶段 %d 没有布局项却给了绑定", st); return 0; }
+        const int16_t *const sdyn = p->stage_dyn[st];
+        if (!sdyn) continue;
+        const nvn_gpu_layout_ent *const ents = p->stage_ents[st];
+        for (uint32_t i = 0; i < n; i++) {
+            const nvn_gpu_binding *b = &c->binds[st][i].b;
+            if (b->cls != NVN_GPU_RES_UBO) continue;
+            const int di = sdyn[b->ent];
+            if (di >= 0 && !write_dynamic_offset(c, p, b, &ents[b->ent], (uint32_t)di)) return 0;
+        }
     }
-    // A descriptor-free pipeline ignores bindings left by the previous pipeline.
-    if (!p->nset) return 1;
-    uint32_t pool_mask = 0; struct pool_set_info pinfo[4] = {0};   // 各池绑定（绑定号, 快照序号）的混合和，进备忘 / 回收的键
-    if (c->pool_active && !pool_set_mask(c, p, compute, &pool_mask, pinfo)) return 0;
-    uint32_t dirty = c->desc_dirty & ((1u << p->nset) - 1u);
-    // 哪一组都没变、布局和绑定点也没换：命令缓冲里绑着的就是这几组，不用重写也不用重绑。
-    // 纹素缓冲的格式核对随管线变（见 write_binds），有这类绑定的管线不走这条近路。
+    return 1;
+}
+
+static __attribute__((noinline)) int bind_descriptor_groups_write(
+        struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int compute,
+        uint32_t dirty, uint32_t pool_mask, const struct pool_set_info *pinfo) {
     struct nvn_gpu_pipe_s *pm = (struct nvn_gpu_pipe_s *)(uintptr_t)p;
-    if (!pm->texel_binds) {
-        int8_t has = -1;
-        for (int st = 0; st <= NVN_GPU_SH_CS; st++) for (uint32_t i = 0; i < p->stage_nent[st]; i++)
-            if (p->stage_ents[st][i].cls == NVN_GPU_RES_TBUF || p->stage_ents[st][i].cls == NVN_GPU_RES_IMAGE_TBUF) has = 1;
-        pm->texel_binds = has;
-    }
-    if (!dirty && !c->dyn_dirty && p->texel_binds < 0) return 1;
     const uint8_t dynd = c->dyn_dirty;   // 只有动态 UBO 偏移变了：不重写组，下面只用新偏移重绑
     const int tm = g_draw_tm; const uint64_t t0 = tm ? now_ns() : 0;   // 诊断：这四步各用多久（nvk_diag 的 GPUTIME 位 开着才计）
     // 描述符组备忘（nvk_desc_memo，缺省开，0 = 关；照 d2r-mobile 安卓笔记 perf-round2 发现 4）：
@@ -9130,17 +9146,56 @@ static int bind_descriptor_groups(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_
     }
     const uint64_t t3 = tm ? now_ns() : 0;
     c->desc_dirty = 0; c->dyn_dirty = 0;
-    if ((dirty || dynd) && p->nset) {
-        uint32_t offs[32], no = 0;   // 动态偏移按（组号、组内动态序号）顺序拼成一串；每次绑定都把所有组的偏移一并给出
-        if (p->dyn_all) for (uint32_t s = 0; s < p->nset && s < 4; s++) for (uint32_t k = 0; k < p->ndyn[s]; k++) offs[no++] = c->dyn_off[s][k];
-        vkCmdBindDescriptorSets(c->cb, compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                p->layout, 0, p->nset, c->desc_sets, no, no ? offs : NULL);
+    if (dirty || dynd) {
+        bind_current_descriptor_sets(c, p, compute);
         if (tm && !dirty) __atomic_fetch_add(&g_dyn_rebind, 1, __ATOMIC_RELAXED);
     }
     if (tm) { const uint64_t t4 = now_ns();
         __atomic_fetch_add(&g_desc_ns[0], (t1 - t0) + ta, __ATOMIC_RELAXED); __atomic_fetch_add(&g_desc_ns[1], (t2 - t1) - ta, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_desc_ns[2], t3 - t2, __ATOMIC_RELAXED); __atomic_fetch_add(&g_desc_ns[3], t4 - t3, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_desc_nw, nw, __ATOMIC_RELAXED); __atomic_fetch_add(&g_desc_sets, (uint64_t)__builtin_popcount(dirty), __ATOMIC_RELAXED); }
+    return 1;
+}
+
+// 脏组分配新对象，不能更新前一笔已经引用的组；跨阶段共用同一组时写全组。
+static int bind_descriptor_groups(struct nvn_gpu_cmd_s *c, const struct nvn_gpu_pipe_s *p, int compute) {
+    const uint8_t point = compute ? 2 : 1;
+    if (c->desc_layout != p->layout || c->desc_point != point) {
+        c->desc_layout = p->layout; c->desc_point = point; c->desc_dirty = 0xfu;
+        memset(c->desc_sets, 0, sizeof c->desc_sets);
+        memset(c->dyn_off, 0, sizeof c->dyn_off); c->dyn_dirty = 0;   // 换了布局全部重写重绑，动态偏移在下面从 binds 里重算
+    } else {
+        c->desc_dirty |= feedback_desc_dirty(c);
+    }
+    // A descriptor-free pipeline ignores bindings left by the previous pipeline.
+    if (!p->nset) return 1;
+    uint32_t pool_mask = 0; struct pool_set_info pinfo[4] = {0};   // 各池绑定（绑定号, 快照序号）的混合和，进备忘 / 回收的键
+    if (c->pool_active && !pool_set_mask(c, p, compute, &pool_mask, pinfo)) return 0;
+    uint32_t dirty = c->desc_dirty & ((1u << p->nset) - 1u);
+    // 哪一组都没变、布局和绑定点也没换：命令缓冲里绑着的就是这几组，不用重写也不用重绑。
+    // 纹素缓冲的格式核对随管线变（见 write_binds），有这类绑定的管线不走这条近路。
+    struct nvn_gpu_pipe_s *pm = (struct nvn_gpu_pipe_s *)(uintptr_t)p;
+    if (!pm->texel_binds) {
+        int8_t has = -1;
+        for (int st = 0; st <= NVN_GPU_SH_CS; st++) for (uint32_t i = 0; i < p->stage_nent[st]; i++)
+            if (p->stage_ents[st][i].cls == NVN_GPU_RES_TBUF || p->stage_ents[st][i].cls == NVN_GPU_RES_IMAGE_TBUF) has = 1;
+        pm->texel_binds = has;
+    }
+    if (dirty || p->texel_binds >= 0) return bind_descriptor_groups_write(c, p, compute, dirty, pool_mask, pinfo);
+    if (!c->dyn_dirty) return 1;
+
+    const int tm = g_draw_tm;
+    const uint64_t t0 = tm ? now_ns() : 0;
+    if (!update_dynamic_offsets(c, p, compute)) return 0;
+    const uint64_t t3 = tm ? now_ns() : 0;
+    c->desc_dirty = 0; c->dyn_dirty = 0;
+    bind_current_descriptor_sets(c, p, compute);
+    if (tm) {
+        const uint64_t t4 = now_ns();
+        __atomic_fetch_add(&g_dyn_rebind, 1, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_desc_ns[1], t3 - t0, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_desc_ns[3], t4 - t3, __ATOMIC_RELAXED);
+    }
     return 1;
 }
 
