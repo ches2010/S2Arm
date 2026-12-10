@@ -55,7 +55,7 @@ WAYS = [{'T_VIEW_MEMO': '1', 'T_VIEW_REUSE': '0', 'T_VIEW_WAYS': '2'}, {'T_VIEW_
 WAY_MUT = [
     ('第二格从不认', 'if (e2 && !VM_KEY(e) && VM_KEY(e2))', 'if (0 && e2 && !VM_KEY(e) && VM_KEY(e2))'),
     ('没命中总占第一格', '    if (e2 && !VM_KEY(e)) e = !e->ok ? e : !e2->ok ? e2 : e->ru ? e2 : e;', '    (void)0;'),
-    ('命中不记最近用过', 'if (e2) { e->ru = 1; e2->ru = 0; if (e != &g_vm[vh])', 'if (e2) { if (e != &g_vm[vh])'),
+    ('命中不记最近用过', 'if (e2) { e->ru = 1; e2->ru = 0; if (e != &tl->vm[vh])', 'if (e2) { if (e != &tl->vm[vh])'),
     ('换掉最近用过的那格', 'e->ru ? e2 : e;', 'e->ru ? e : e2;'),
 ]
 

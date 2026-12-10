@@ -210,3 +210,13 @@ native-test-gw_cover:
 	$(CC) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -I$(NVN_REPLAY_DIR) graphics/nvn/tests/t_gw_cover.c -o $(BUILD)/tests/t_gw_cover
 	timeout 60 $(BUILD)/tests/t_gw_cover
 TEST_TARGETS += native-test-gw_cover
+
+# 资源回放线程状态的观察函数只追加到单测生成的副本。
+.PHONY: native-test-res_tls
+native-test-res_tls:
+	@mkdir -p $(BUILD)/tests
+	python3 graphics/nvn/tests/res_tls_mutation_test.py --emit-probe $(BUILD)/tests/rp_res_tls_probe.c
+	$(CC) $(CFLAGS) -DS2A_TEST_TS_ALLOC -DS2A_GPU_LAND_TEST -DS2A_TEST_TREG_SCRUB -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -Wno-unused-parameter -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	  -o $(BUILD)/tests/t_res_tls graphics/nvn/tests/t_res_tls.c graphics/nvn/tests/nvn_clear_view_unused.c $(filter-out $(NVN_REPLAY_DIR)/rp_res.c,$(NVN_REPLAY_CORE)) $(BUILD)/tests/rp_res_tls_probe.c $(NVN_REPLAY_WEAK) -pthread -lm
+	timeout 30 $(BUILD)/tests/t_res_tls
+TEST_TARGETS += native-test-res_tls

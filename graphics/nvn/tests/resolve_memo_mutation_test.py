@@ -65,7 +65,7 @@ def run(name, target, code, extra=None, strict=False):
 
 
 ALIAS_COND = 'return e->gen == gen && e->pub == pub && e->addr == addr && e->len == len;'
-SERIAL_COND = 'if (e->gen == gen && e->serial == serial) { g_serial_memo.hits++; return e->x; }'
+SERIAL_COND = 'if (e->gen == gen && e->serial == serial) { tl->serial_memo.hits++; return e->x; }'
 
 MUTANTS = [
     ('别名备忘忽略发布副本', BUF,
@@ -75,7 +75,7 @@ MUTANTS = [
      ALIAS_COND, 'return e->gen == gen && e->pub == pub && e->addr == addr;',
      'h1 == hz && l1 == lz + 2'),
     ('序号备忘忽略 g_ser_gen', RES,
-     SERIAL_COND, 'if (e->serial == serial) { g_serial_memo.hits++; return e->x; }',
+     SERIAL_COND, 'if (e->serial == serial) { tl->serial_memo.hits++; return e->x; }',
      'rp_serial_test_resolve(t.serial) == NULL'),
 ]
 
