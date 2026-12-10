@@ -83,11 +83,13 @@ void s2a_direct_diag_frame(void) { g_diag_frames++; }
 #ifdef S2A_TEST_TREG_SCRUB
 static int g_ubo_split_flag = -1, g_count_scalar, g_scalar_lookup[2];
 static void (*g_prebind_observe_draw)(void);
+static void (*g_cbuf_observe_pass_begin)(void);
 void rp_test_scalar_lookup(int sampler) { if (g_count_scalar) g_scalar_lookup[sampler]++; }
 #endif
 static int g_flag_ds_none = -1;   // --ds-none 档设 1：开关 nvk_ds_none（鸿蒙产品缺省开；其余档取代码缺省 0，ds_none_on 进程内只读一次）
 static int g_flag_ts_true = -1;   // 用例设：开关 nvk_ts_true（-1 = 缺省，同代码缺省：开）
 static int g_test_idle_split, g_test_split_override = -1;
+static int g_cbuf_gwp_flag;
 int nvn_plat_flag(const char *name, int dflt) {
     if (g_test_split_override >= 0 && !strcmp(name, "nvk_split")) return g_test_split_override;
     if (g_test_idle_split && !strcmp(name, "nvk_split_idle")) return 1;
@@ -103,7 +105,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_gland_eager")) { g_gland_eager_dflt = dflt; return g_flag_gland_eager; }
     if (!strcmp(name, "nvk_linear_wb")) { g_lwb_dflt = dflt; return g_flag_linear_wb < 0 ? dflt : g_flag_linear_wb; }
     if (!strcmp(name, "nvk_linear_upload")) { g_lup_dflt = dflt; return g_flag_linear_upload < 0 ? dflt : g_flag_linear_upload; }
-    if (!strcmp(name, "nvk_gwp_seq")) { const char *e = getenv("T_GWP"); return e ? atoi(e) : dflt; }
+    if (!strcmp(name, "nvk_gwp_seq")) { const char *e = getenv("T_GWP"); return g_cbuf_gwp_flag ? 1 : e ? atoi(e) : dflt; }
     if (!strcmp(name, "nvk_ts_true")) return g_flag_ts_true < 0 ? dflt : g_flag_ts_true;
     if (!strcmp(name, "nvk_buf_dirtylog")) return g_flag_buf_dirtylog < 0 ? dflt : g_flag_buf_dirtylog;
     if (!strcmp(name, "nvk_land_noresync")) return g_flag_land_noresync < 0 ? dflt : g_flag_land_noresync;
@@ -591,6 +593,9 @@ static void area_note(int32_t x, int32_t y, uint32_t w, uint32_t h) {
 }
 void nvn_gpu_pass_begin(nvn_gpu_cmd c, const nvn_gpu_pass_desc *d) {
     (void)c; if (g_npd < 8) g_pd[g_npd] = *d; g_npd++; g_pass_open = 1;
+#ifdef S2A_TEST_TREG_SCRUB
+    if (g_cbuf_observe_pass_begin) g_cbuf_observe_pass_begin();
+#endif
     g_area_set = d->area_w && d->area_h; g_area_x = d->area_x; g_area_y = d->area_y; g_area_w = d->area_w; g_area_h = d->area_h; g_area_fw = d->w; g_area_fh = d->h;
     if (!g_color_sample_test) return;
     g_color_target = d->color[0].view;
@@ -11860,6 +11865,166 @@ static void t_graphics_cbuf_prep_before_pass(void) {
 
 
 #ifdef S2A_TEST_TREG_SCRUB
+extern uint64_t rp_gwp_seq_hits;
+extern void rp_gwp_seq_test_reset(void);
+extern int rp_draw_same_force;
+extern void rp_draw_same_stats(uint64_t took[5], uint64_t same[5], uint64_t *draws);
+static uint64_t cbuf_probe_addr, cbuf_probe_key, cbuf_probe_id, cbuf_probe_hits;
+static int cbuf_probe_draw, cbuf_probe_case;
+static const uint8_t *cbuf_probe_overlay;
+static uint64_t cbuf_probe_queries[3];
+static int cbuf_probe_stage[3];
+enum { CBUF_PROBE_CLEAR, CBUF_PROBE_LAND, CBUF_PROBE_WRITE, CBUF_PROBE_POOL, CBUF_PROBE_SAME, CBUF_PROBE_UNPREPARED, CBUF_PROBE_ALIAS };
+
+#ifdef S2A_TEST_CBUF_PQ
+extern int rp_test_cbuf_is_staged(nvn_gpu_cmd, int, unsigned, int, const p_bind_buf *);
+#endif
+
+static void cbuf_probe_pass(void) {
+    g_cbuf_observe_pass_begin = NULL;
+    if (cbuf_probe_case == CBUF_PROBE_LAND) {
+        const uint8_t data[64] = {0x6a};
+        rp_buf_gpu_write_land_from(cbuf_probe_key, cbuf_probe_id, 1, data);
+        cbuf_probe_id = 0;
+    } else if (cbuf_probe_case == CBUF_PROBE_WRITE) {
+        cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
+        CHECK(cbuf_probe_id != 0);
+    } else if (cbuf_probe_case == CBUF_PROBE_POOL) {
+        const uint64_t epoch = rp_buf_epoch();
+        nvn_be_pool_del(cbuf_probe_overlay);
+        CHECK(rp_buf_epoch() == epoch);   // 只有池表代号变，仍必须拒绝旧的否定结果。
+    }
+#ifdef S2A_TEST_CBUF_PQ
+    else if (cbuf_probe_case == CBUF_PROBE_UNPREPARED) {
+        const p_bind_buf ub = {.addr = cbuf_probe_addr, .size = 64};
+        const uint64_t initial = rp_gwp_seq_hits;
+        uint64_t before = initial;
+        CHECK(rp_test_cbuf_is_staged(&g_fake_cmd, 1, 1, 1, &ub));   // 这一格是 SUPPORT，准备表为 0
+        CHECK(rp_gwp_seq_hits == before + 1);
+        if (rp_gwp_seq_hits != before + 1) puts("RED CBUF-unknown");
+        before = rp_gwp_seq_hits;
+        CHECK(rp_test_cbuf_is_staged(&g_fake_cmd, 5, 0, 0, &ub));
+        CHECK(rp_gwp_seq_hits == before + 1);
+        before = rp_gwp_seq_hits;
+        CHECK(rp_test_cbuf_is_staged(&g_fake_cmd, 1, 0, 0, &ub));   // 旧图形结论存在，非图形调用仍现查
+        CHECK(rp_gwp_seq_hits == before + 1);
+        if (rp_gwp_seq_hits != before + 1) puts("RED CBUF-without-graphics-prepare");
+        cbuf_probe_hits += rp_gwp_seq_hits - initial;
+    }
+#endif
+}
+
+static void cbuf_probe_after_draw(void) {
+    const int i = cbuf_probe_draw++;
+    CHECK(i < 3 && g_nfb[1] != 0);
+    if (i >= 3 || !g_nfb[1]) return;
+    cbuf_probe_queries[i] = rp_gwp_seq_hits - cbuf_probe_hits;
+    cbuf_probe_hits = rp_gwp_seq_hits;
+    cbuf_probe_stage[i] = g_fb[1][0].u.b.buf == &g_arena_buf;
+    if (cbuf_probe_case == CBUF_PROBE_SAME && i == 1) {
+        cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
+        CHECK(cbuf_probe_id != 0);
+    }
+}
+
+static void t_cbuf_pending_reuse(void) {
+    const int saved_same = rp_draw_same_force;
+    const int saved_split = g_ubo_split_flag, saved_tracked = g_pg_tracked;
+    g_ubo_split_flag = 0;
+    for (int arm = CBUF_PROBE_CLEAR; arm <= CBUF_PROBE_ALIAS; arm++) {
+        pass_fresh();
+        memset(g_pmem, 0, sizeof g_pmem);
+        g_pg_tracked = 1;
+        nvn_be_pool_add(g_pmem, sizeof g_pmem);
+        const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+        cbuf_probe_addr = base + PG;
+        g_cbuf_gwp_flag = 1; rp_gwp_seq_test_reset();
+        // 有一段无关的 GPU 写，保证 rp_buf_gpu_pending 的入口每次都进实际查询并记次。
+        uint64_t dummy_key = 0;
+        const uint64_t dummy = rp_buf_gpu_write_note(base, 64, &dummy_key);
+        CHECK(dummy != 0);
+        cbuf_probe_case = arm; cbuf_probe_draw = 0; cbuf_probe_id = 0;
+        if (arm == CBUF_PROBE_LAND) {
+            cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
+            CHECK(cbuf_probe_id != 0);
+        } else if (arm == CBUF_PROBE_POOL) {
+            nvn_be_pool_add(g_pmem + PG, PG);
+            cbuf_probe_addr += 256;
+            cbuf_probe_id = rp_buf_gpu_write_note(cbuf_probe_addr, 64, &cbuf_probe_key);
+            CHECK(cbuf_probe_id != 0);
+            cbuf_probe_overlay = g_pmem + PG + 128;
+            nvn_be_pool_add(cbuf_probe_overlay, 512);
+            CHECK(!rp_buf_gpu_pending(cbuf_probe_addr, 64));
+        }
+        if (arm == CBUF_PROBE_ALIAS) CHECK(rp_buf_alias_set(base + 2 * PG, 64, base + 3 * PG));
+        stream s = {0}; q_env(&s);
+        g_fprog.nent[1] = 1;
+        g_fprog.ent[1][0] = (nvn_gpu_layout_ent){.cls = NVN_GPU_RES_UBO, .count = 1,
+            .src_kind = NVN_RB_CBUF, .access = NVN_GPU_ACC_R};
+        put_bind(&s, OP_BIND_UBO, 1, 0, cbuf_probe_addr, 64);
+        const int n = arm == CBUF_PROBE_SAME ? 3 : 1;
+#ifdef S2A_TEST_CBUF_PQ
+        if (arm == CBUF_PROBE_UNPREPARED) {
+            g_fprog.nent[1] = 2;   // SUPPORT 留下真正未查询的项。
+            g_fprog.ent[1][1] = (nvn_gpu_layout_ent){.binding = 1, .cls = NVN_GPU_RES_UBO,
+                .count = 1, .src_kind = NVN_RB_SUPPORT, .access = NVN_GPU_ACC_R};
+        }
+#endif
+        for (int i = 0; i < n; i++) {
+            // 切换布局未消费的槽，迫使 CBUF 真走发绑定，SM_UB 输入仍完全相同。
+            if (i > 0) put_bind(&s, OP_BIND_UBO, 1, 15, i == 1 ? base + PG + 128 : 0, i == 1 ? 64 : 0);
+            q_draw(&s);
+        }
+        end(&s);
+        rp_draw_same_force = arm == CBUF_PROBE_SAME;
+        uint64_t same_before[5], same_after[5];
+        rp_draw_same_stats(same_before, (uint64_t[5]){0}, &(uint64_t){0});
+        cbuf_probe_hits = rp_gwp_seq_hits;
+        g_cbuf_observe_pass_begin = cbuf_probe_pass;
+        g_prebind_observe_draw = cbuf_probe_after_draw;
+        submit1(&s);
+        g_prebind_observe_draw = NULL;
+        g_cbuf_observe_pass_begin = NULL;
+        rp_draw_same_stats(same_after, (uint64_t[5]){0}, &(uint64_t){0});
+        CHECK(cbuf_probe_draw == n);
+        const int expect_missed = arm == CBUF_PROBE_WRITE || arm == CBUF_PROBE_POOL;
+        const uint64_t first = arm == CBUF_PROBE_LAND || arm == CBUF_PROBE_ALIAS || expect_missed ? 2 : 1;
+        printf("CBUF arm=%d first queries=%llu expected=%llu staged=%d\n", arm,
+               (unsigned long long)cbuf_probe_queries[0], (unsigned long long)first, cbuf_probe_stage[0]);
+        CHECK(cbuf_probe_queries[0] == first && cbuf_probe_stage[0] == 1);
+        if (arm == CBUF_PROBE_CLEAR && cbuf_probe_queries[0] != 1) puts("RED CBUF-clear-repeat");
+        if (arm == CBUF_PROBE_ALIAS && cbuf_probe_queries[0] != 2) puts("RED CBUF-alias");
+        if (arm == CBUF_PROBE_LAND) {
+            if (cbuf_probe_queries[0] != 2 || cbuf_probe_stage[0] != 1) puts("RED CBUF-land");
+            const nvn_gpu_binding *b = &g_fb[1][0];
+            CHECK(b->u.b.buf == &g_arena_buf && b->u.b.off < sizeof g_arena && g_arena[b->u.b.off] == 0x6a);
+        }
+        const int missed = nvn_unimpl_count("draw", "uniform_gpu_pending_unprepared");
+        CHECK(missed == expect_missed);
+        if (arm == CBUF_PROBE_POOL && (missed != 1 || cbuf_probe_queries[0] != 2)) puts("RED CBUF-pool-after-prepare");
+        if (arm == CBUF_PROBE_WRITE && (missed != 1 || cbuf_probe_queries[0] != 2)) puts("RED CBUF-write-after-prepare");
+        if (arm == CBUF_PROBE_SAME) {
+            printf("CBUF same: reused=%llu queries=%llu/%llu/%llu staged=%d/%d/%d\n",
+                   (unsigned long long)(same_after[2] - same_before[2]),
+                   (unsigned long long)cbuf_probe_queries[0], (unsigned long long)cbuf_probe_queries[1],
+                   (unsigned long long)cbuf_probe_queries[2], cbuf_probe_stage[0], cbuf_probe_stage[1], cbuf_probe_stage[2]);
+            CHECK(same_after[2] - same_before[2] == 1);
+            CHECK(cbuf_probe_queries[1] == 0 && cbuf_probe_stage[1]);
+            CHECK(cbuf_probe_queries[2] == 2 && !cbuf_probe_stage[2]);
+            if (cbuf_probe_queries[2] != 2 || cbuf_probe_stage[2]) puts("RED CBUF-same-write");
+        }
+        if (cbuf_probe_id) rp_buf_gpu_write_land(cbuf_probe_key, cbuf_probe_id, 0);
+        rp_buf_gpu_write_land(dummy_key, dummy, 0);
+        fake_complete(NVN_GPU_DONE_OK);
+        g_cbuf_gwp_flag = 0; rp_gwp_seq_test_reset();
+    }
+    rp_draw_same_force = saved_same;
+    g_ubo_split_flag = saved_split; g_pg_tracked = saved_tracked;
+    pass_fresh();
+}
+#endif
+
+#ifdef S2A_TEST_TREG_SCRUB
 static void prebind_bind(stream *s, uint64_t handle) {
     p_bind_handles *bh = put(s, OP_BIND_TEX, sizeof *bh);
     bh->stage = 1; bh->first = 5; bh->n = 1; bh->h[0] = handle;
@@ -12458,6 +12623,11 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--pin-tmp-owner")) { t_pin_tmp_owner(); printf("pin tmp owner: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--view-memo-tmp")) { t_view_memo_tmp(); printf("view memo tmp: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
 #ifdef S2A_TEST_TREG_SCRUB
+    if (argc > 1 && !strcmp(argv[1], "--cbuf-pending-reuse")) {
+        t_cbuf_pending_reuse();
+        printf("CBUF pending reuse: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--hist-gate")) { t_hist_gate(); printf("hist gate: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
 #endif
     if (argc > 1 && !strcmp(argv[1], "--cbuf-device-range")) { t_cbuf_device_range(); printf("CBUF range: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
