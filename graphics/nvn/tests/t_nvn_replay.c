@@ -4017,6 +4017,178 @@ static void t_buf_mirror_fail_once(void) {   // 池镜像建不出来：同一�
     CHECK(g_buf_creates - c0 == 2);
     nvn_be_shutdown_session();
 }
+#ifdef S2A_TEST_SHADOW_IC
+uint64_t rp_test_shadow_map_reads(void);
+static void t_shadow_ic_count(int baseline) {
+    nvn_be_shutdown_session();
+    nvn_unimpl_reset();
+    const uint64_t addr = (uintptr_t)g_pmem;
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    const uint64_t before = rp_test_shadow_map_reads();
+    for (int i = 0; i < 1000; i++) CHECK(rp_buf_resolve(&g_fake_cmd, addr, 16, NULL, NULL) == 1);
+    const uint64_t calls = rp_test_shadow_map_reads() - before;
+    printf("shadow map lookups: %llu/1000\n", (unsigned long long)calls);
+    CHECK(calls == (baseline ? 1000 : 1));
+    nvn_be_pool_del(g_pmem);
+    nvn_be_shutdown_session();
+}
+
+#ifndef S2A_TEST_SHADOW_BASELINE
+int rp_test_shadow_ic_at(unsigned slot, const void *mem);
+unsigned rp_test_shadow_ic_used(void);
+int rp_test_shadow_lookup_state(const uint8_t *mem);
+void rp_buf_pool_gone(const void *mem);
+void rp_buf_frame_flip(void);
+void rp_buf_reset(void);
+
+static unsigned expected_shadow_slot(const void *mem) {
+    return (unsigned)(((uint64_t)(uintptr_t)mem * UINT64_C(0x9e3779b97f4a7c15)) >> 58);
+}
+
+static void t_shadow_ic_lifetime(void) {
+    static _Alignas(64) uint8_t pools[65][PG];
+    uint8_t *first[64] = {0}, *a = NULL, *b = NULL;
+    for (unsigned i = 0; i < 65; i++) {
+        unsigned slot = expected_shadow_slot(pools[i]);
+        if (first[slot]) { a = first[slot]; b = pools[i]; break; }
+        first[slot] = pools[i];
+    }
+    CHECK(a && b);
+    if (!a || !b) return;
+    const unsigned slot = expected_shadow_slot(a);
+    nvn_be_shutdown_session();
+    nvn_unimpl_reset();
+    g_pg_tracked = 0;
+    g_buf_cpu_auto = 1;
+    nvn_be_pool_add(a, PG);
+    nvn_be_pool_add(b, PG);
+
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)a, 16, NULL, NULL));
+    CHECK(rp_test_shadow_ic_at(slot, a));
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)b, 16, NULL, NULL));
+    CHECK(rp_test_shadow_ic_at(slot, b) && !rp_test_shadow_ic_at(slot, a));
+    CHECK(rp_buf_mirrors() == 2);
+    const uint64_t before = rp_test_shadow_map_reads();
+    const uint8_t *source = NULL;
+    CHECK(rp_buf_cpu_read_source((uintptr_t)a, 16, &source) == 0 && source == a);
+    CHECK(rp_test_shadow_map_reads() == before + 1 && rp_test_shadow_ic_at(slot, a));
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)a, 16, NULL, NULL));
+    CHECK(rp_test_shadow_map_reads() == before + 1);
+
+    // 删掉撞槽但没占槽的 b，a 仍然命中。
+    nvn_be_pool_del(b);
+    CHECK(rp_test_shadow_ic_at(slot, a));
+    nvn_be_pool_del(a);
+    const int dropped = !rp_test_shadow_ic_at(slot, a);
+    CHECK(dropped);
+    if (!dropped) return;
+    CHECK(rp_buf_mirrors() == 0);
+
+    // 同一地址复用，旧影子释放后重新建，读到的是新池内容。
+    memset(a, 0x72, PG);
+    nvn_be_pool_add(a, PG);
+    int creates = g_buf_creates;
+    nvn_gpu_buf mirror = NULL;
+    nvn_be_sub_begin();
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)a, 16, &mirror, NULL));
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_buf_creates == creates + 1 && mirror && mirror->cpu && mirror->cpu[0] == 0x72);
+
+    // 第二份镜像失败时沿用第一份，健康条目仍命中。
+    rp_buf_frame_flip();
+    g_buf_fail_bytes = PG;
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)a, 16, &mirror, NULL));
+    CHECK(g_buf_creates == creates + 2 && rp_test_shadow_ic_at(slot, a));
+    g_buf_fail_bytes = 0;
+
+    uint8_t *other = NULL;
+    for (unsigned i = 0; i < 65; i++) {
+        if (expected_shadow_slot(pools[i]) != slot) { other = pools[i]; break; }
+    }
+    CHECK(other);
+    if (!other) return;
+    nvn_be_pool_add(other, PG);
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)other, 16, NULL, NULL));
+    CHECK(rp_test_shadow_ic_used() == 2);
+    rp_buf_reset();
+    const int reset = rp_test_shadow_ic_used() == 0;
+    CHECK(reset);
+    if (!reset) return;
+    CHECK(rp_buf_mirrors() == 0);
+    creates = g_buf_creates;
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)a, 16, NULL, NULL));
+    CHECK(g_buf_creates == creates + 1);
+    nvn_be_pool_del(a);
+    nvn_be_pool_del(other);
+    nvn_be_shutdown_session();
+    g_buf_cpu_auto = 0;
+}
+
+static void t_shadow_ic_failed(void) {
+    nvn_be_shutdown_session();
+    nvn_unimpl_reset();
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    g_buf_fail_bytes = sizeof g_pmem;
+    const int creates = g_buf_creates;
+    const uint64_t before = rp_test_shadow_map_reads();
+    CHECK(!rp_buf_resolve(&g_fake_cmd, (uintptr_t)g_pmem, 16, NULL, NULL));
+    CHECK(rp_test_shadow_lookup_state(g_pmem) == -1);
+    const int failed_uncached = rp_test_shadow_ic_used() == 0;
+    CHECK(failed_uncached);
+    if (!failed_uncached) return;
+    CHECK(!rp_buf_resolve(&g_fake_cmd, (uintptr_t)g_pmem, 16, NULL, NULL));
+    CHECK(rp_test_shadow_map_reads() == before + 3 && g_buf_creates == creates + 1);
+    CHECK(nvn_unimpl_count("gpu", "buf_create_pool_mirror") == 2);
+    nvn_be_pool_del(g_pmem);
+    nvn_be_shutdown_session();
+    g_buf_fail_bytes = 0;
+}
+
+struct shadow_ic_stress {
+    const uint8_t *mem;
+    _Atomic unsigned reads, errors;
+    _Atomic int done;
+};
+
+static void *shadow_ic_observe(void *arg) {
+    struct shadow_ic_stress *test = arg;
+    do {
+        const uint8_t *source = NULL;
+        if (rp_buf_cpu_read_source((uintptr_t)test->mem, 16, &source) || source != test->mem)
+            atomic_fetch_add(&test->errors, 1);
+        atomic_fetch_add(&test->reads, 1);
+    } while (!atomic_load(&test->done) || atomic_load(&test->reads) < 256);
+    return NULL;
+}
+
+static void t_shadow_ic_threads(void) {
+    nvn_be_shutdown_session();
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)g_pmem, 16, NULL, NULL));
+    struct shadow_ic_stress test = {.mem = g_pmem};
+    pthread_t thread;
+    const int created = pthread_create(&thread, NULL, shadow_ic_observe, &test);
+    CHECK(!created);
+    if (created) return;
+    while (!atomic_load(&test.reads)) sched_yield();
+    const int creates = g_buf_creates;
+    for (int i = 0; i < 64; i++) {
+        rp_buf_pool_gone(g_pmem);
+        const unsigned reads = atomic_load(&test.reads);
+        while (atomic_load(&test.reads) - reads < 2) sched_yield();
+        CHECK(rp_buf_resolve(&g_fake_cmd, (uintptr_t)g_pmem, 16, NULL, NULL));
+    }
+    atomic_store(&test.done, 1);
+    CHECK(!pthread_join(thread, NULL));
+    CHECK(atomic_load(&test.errors) == 0 && g_buf_creates == creates + 64);
+    printf("shadow IC concurrent: %u lookups, 64 replacements\n", atomic_load(&test.reads));
+    nvn_be_pool_del(g_pmem);
+    nvn_be_shutdown_session();
+}
+#endif
+#endif
+
 static void t_buf_mirror(void) {   // 池镜像：首次使用建一份、按页同步；没写过的页不重传；按使用点的先后保证 GPU 顺序
     nvn_be_sub_begin();
     nvn_be_shutdown_session(); nvn_unimpl_reset(); memset(g_pg_gen, 0, sizeof g_pg_gen); g_pg_tracked = 1; g_nbw = 0; g_dirty_now = 100;
@@ -12452,6 +12624,18 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--gpu-land-destroy")) { t_gpu_land_destroy(); printf("gpu land destroy: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--gpu-land")) { t_gpu_land_concurrent(); printf("gpu land: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--gpu-land-merge")) { t_gpu_land_merge(); printf("gpu land merge: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+#endif
+#ifdef S2A_TEST_SHADOW_IC
+    if (argc == 2 && (!strcmp(argv[1], "--shadow-ic") || !strcmp(argv[1], "--shadow-baseline"))) {
+        t_shadow_ic_count(!strcmp(argv[1], "--shadow-baseline"));
+#ifndef S2A_TEST_SHADOW_BASELINE
+        t_shadow_ic_lifetime();
+        if (!g_fail) t_shadow_ic_failed();
+        if (!g_fail) t_shadow_ic_threads();
+#endif
+        printf("shadow IC: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
 #endif
     if (argc > 1 && !strcmp(argv[1], "--pass-plan-bench")) { bench_pass_plan(); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--frec-gputex")) { t_frec_gputex_load(); t_frec_gputex_3d(); t_frec_end_cmp(); t_frec_memd(); t_frec_reg_changes(); t_frec_pass_reset(); t_frec_img_diff(); printf("frec gputex: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
