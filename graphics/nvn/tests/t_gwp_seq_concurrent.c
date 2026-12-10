@@ -4,6 +4,7 @@
 #ifndef GWP_TEST_SOURCE
 #define GWP_TEST_SOURCE "rp_buf.c"
 #endif
+#define S2A_TEST_ACTR_SCAN
 #include GWP_TEST_SOURCE
 
 #include <sched.h>
@@ -19,6 +20,9 @@ static int flag_override = 1;
 static pthread_mutex_t copy_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t copy_cv = PTHREAD_COND_INITIALIZER;
 static int copied_half, resume_copy;
+static _Thread_local unsigned actr_visits;
+
+void rp_test_actr_visit(void) { actr_visits++; }
 
 static uint64_t address(unsigned pool, size_t offset) {
     return (uintptr_t)pools[pool] + offset;
@@ -130,6 +134,68 @@ static void *land(void *arg) {
     return NULL;
 }
 
+static void expect_scan(uint64_t addr, uint64_t len, int any, unsigned visits, const char *why) {
+    actr_visits = 0;
+    const int result = actr_any(addr, len);
+    if (result != any || actr_visits != visits)
+        fprintf(stderr, "addr=%#llx len=%llu expected=%d/%u actual=%d/%u\n",
+                (unsigned long long)addr, (unsigned long long)len, any, visits, result, actr_visits);
+    check(result == any && actr_visits == visits, why);
+}
+
+static void envelope_test(void) {
+    flag_override = 2;
+    rp_gwp_seq_test_reset();
+    struct shadow s[ACTR_N + 1] = {
+        {.mem = (const uint8_t *)(uintptr_t)800, .size = 16},
+        {.mem = (const uint8_t *)(uintptr_t)100, .size = 16},
+        {.mem = (const uint8_t *)(uintptr_t)300, .size = 32},
+        {.mem = (const uint8_t *)(uintptr_t)105, .size = 4},
+    };
+    pthread_mutex_lock(&g_bmu);
+    expect_scan(300, 1, 0, 0, "空快照不扫区间");
+    for (int i = 0; i < 4; i++) act_add(&s[i]);
+    expect_scan(90, 10, 0, 0, "包络左界接触不扫区间");
+    expect_scan(90, 11, 1, 1, "请求跨过包络左界");
+    expect_scan(100, 1, 1, 1, "乱序池发布后首项为最小起点");
+    expect_scan(116, 184, 0, 3, "包络内部空洞在有序起点早停");
+    expect_scan(116, 185, 1, 3, "跨过下一池首字节");
+    expect_scan(815, 1, 1, 4, "包络包含末字节");
+    expect_scan(816, 1, 0, 0, "包络右界外不扫区间");
+    act_del(&s[0]);
+    s[0].mem = (const uint8_t *)(uintptr_t)102;
+    s[0].size = 900;
+    act_add(&s[0]);
+    expect_scan(1001, 1, 1, 2, "包络右界可来自中间的长池");
+    for (int i = 0; i < 4; i++) act_del(&s[i]);
+
+    s[0].mem = (const uint8_t *)(uintptr_t)(UINT64_MAX - 7);
+    s[0].size = 7;   // 独占上界恰为 UINT64_MAX，最后一个地址不相交。
+    act_add(&s[0]);
+    expect_scan(UINT64_MAX, 1, 0, 0, "未饱和的最大地址边界");
+    expect_scan(UINT64_MAX - 1, 1, 1, 1, "未饱和的末字节");
+    act_del(&s[0]);
+    s[0].size = 16;
+    act_add(&s[0]);
+    expect_scan(UINT64_MAX, 1, 1, 1, "溢出包络须包含最大地址");
+    expect_scan(UINT64_MAX - 8, 1, 0, 0, "溢出包络仍保留左界");
+    expect_scan(UINT64_MAX - 8, UINT64_MAX, 1, 1, "查询长度溢出按差值判相交");
+    act_del(&s[0]);
+
+    for (int i = 0; i <= ACTR_N; i++) {
+        s[i].mem = (const uint8_t *)(uintptr_t)(4096 + (ACTR_N - i) * 32);
+        s[i].size = 8;
+        if (i == ACTR_N) expect_scan(1, 1, 0, 0, "容量刚好时仍可包络拒绝");
+        act_add(&s[i]);
+    }
+    expect_scan(1, 1, 1, 0, "超出容量须进入精确查询");
+    act_del(&s[ACTR_N]);
+    expect_scan(1, 1, 0, 0, "退回容量后恢复包络拒绝");
+    for (int i = 0; i < ACTR_N; i++) act_del(&s[i]);
+    pthread_mutex_unlock(&g_bmu);
+    puts("✓ actr envelope：乱序、两侧和内洞、最大地址、64/65 池，17 个结果与迭代次数符合预期");
+}
+
 int main(void) {
     for (unsigned i = 0; i < POOL_COUNT; i++) atomic_store(&pool_sizes[i], POOL_BYTES);
     note(ANCHOR, OLD_OFF);
@@ -175,10 +241,11 @@ int main(void) {
 
     // 固定发布者停在奇数序号。两个序号即使相等，也必须走回锁内判定。
     pthread_mutex_lock(&g_bmu);
-    const unsigned seq = __atomic_load_n(&g_actr_seq, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_actr_seq, seq + 1, __ATOMIC_RELAXED);
+    const unsigned seq = __atomic_load_n(&g_actr.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_actr.seq, seq + 1, __ATOMIC_RELAXED);
     check(actr_any(address(ANCHOR, OLD_OFF), WRITE_LEN) == -1, "奇数快照必须回退");
-    __atomic_store_n(&g_actr_seq, seq + 2, __ATOMIC_RELEASE);
+    check(actr_any(UINT64_MAX, 1) == -1, "包络外也必须校验发布序号");
+    __atomic_store_n(&g_actr.seq, seq + 2, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_bmu);
     check(__atomic_load_n(&rp_gwp_seq_hits, __ATOMIC_RELAXED) != 0, "已走到无锁快照");
     flag_override = 0;
@@ -188,6 +255,8 @@ int main(void) {
     flag_override = -1;
     rp_gwp_seq_test_reset();
     check(actr_any(address(ANCHOR, OLD_OFF), WRITE_LEN) == -1, "宿主缺省仍关闭");
+    rp_buf_reset();
+    envelope_test();
     rp_buf_reset();
     printf("✓ t_gwp_seq_concurrent：%d 读者，6 个发布阶段，%d 次活动表增删，%u 次锚池命中，0 假阴\n",
            READERS, CHURN_ROUNDS * 2, checks);

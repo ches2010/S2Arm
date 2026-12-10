@@ -4,6 +4,7 @@
 用法：python3 gwp_seq_mutation_test.py
 仅跑并发与序号断言：python3 gwp_seq_mutation_test.py --concurrent-only
 用 Clang 跑 TSan 和内存序控制：CC=clang python3 gwp_seq_mutation_test.py --concurrent-only --tsan
+用 Clang 跑 ASan/UBSan：CC=clang python3 gwp_seq_mutation_test.py --concurrent-only --asan
 """
 import argparse
 import os
@@ -25,7 +26,17 @@ mutations = [
     ('登记后不发布', RES, 'g_act[g_nact++] = s; s->act = g_nact;\n    actr_pub();', 'g_act[g_nact++] = s; s->act = g_nact;'),
     ('表满时截断而不标一律相交', RES, 'g_nact > ACTR_N ? -1 : g_nact', 'g_nact > ACTR_N ? ACTR_N : g_nact'),
     ('开关开着也不走快照', RES, 'if (!enabled) return -1;', 'return -1;'),
-    ('改映射后不发布别名副本', ALIAS, '    alias_pub();\n    pthread_mutex_unlock(&g_bmu);\n    return 1;', '    pthread_mutex_unlock(&g_bmu);\n    return 1;'),
+    ('改映射后不发布别名副本', ALIAS, '    alias_pub();\n', ''),
+]
+envelope_mutations = [
+    ('丢包络拒绝', 'if (addr <= max_last && (addr >= min_lo || min_lo - addr < len)) {',
+     'if (1 || (addr <= max_last && (addr >= min_lo || min_lo - addr < len))) {', '包络左界接触不扫区间'),
+    ('丢尾界饱和', 'const uint64_t last = tail > UINT64_MAX - r.lo ? UINT64_MAX : r.lo + tail;',
+     'const uint64_t last = r.lo + tail;', '溢出包络须包含最大地址'),
+    ('跳过排序', 'while (j && ranges[j - 1].lo > r.lo)', 'while (0 && j && ranges[j - 1].lo > r.lo)', '请求跨过包络左界'),
+    ('不在更远的起点早停', 'if (addr < r.lo) { any = r.lo - addr < len; break; }',
+     'if (addr < r.lo) { if (r.lo - addr < len) { any = 1; break; } continue; }', '包络内部空洞在有序起点早停'),
+    ('尾界漏最后一个字节', 'addr <= max_last', 'addr < max_last', '包络包含末字节'),
 ]
 srcs = ['graphics/nvn/tests/t_nvn_replay.c', 'graphics/nvn/tests/nvn_clear_view_unused.c',
         *('graphics/nvn/replay/' + x for x in ('rp_exec.c', 'rp_split.c', 'rp_copy_t2b.c', 'rp_clear_tex.c', 'rp_draw_tex.c', 'rp_state.c', 'rp_draw.c', 'rp_entry.c', 'rp_res.c', 'rp_buf.c', 'rp_pass.c', 'rp_present.c', 'nvn_unimpl.c')),
@@ -66,14 +77,14 @@ def replace_once(source, old, new):
     return source.replace(old, new)
 
 
-def run_concurrent(source, name, tsan=False):
+def run_concurrent(source, name, sanitizer=None):
     exe = OUT / name
-    sanitizer = ['-fsanitize=thread'] if tsan else []
+    san_flags = ['-fsanitize=' + sanitizer, '-fno-sanitize-recover=all'] if sanitizer else []
     strip = ['-Wl,-dead_strip', '-Wl,-exported_symbol,_main'] if sys.platform == 'darwin' else ['-Wl,--gc-sections']
-    subprocess.run([CC, *flags, *sanitizer, '-Werror', '-pthread', '-ffunction-sections', '-fdata-sections',
+    subprocess.run([CC, *flags, *san_flags, '-Werror', '-pthread', '-ffunction-sections', '-fdata-sections',
                     '-Iruntime/include', f'-DGWP_TEST_SOURCE="{source}"', 'graphics/nvn/tests/t_gwp_seq_concurrent.c',
                     'graphics/nvn/gfx/nvn/nvn_dirty.c', *strip, *link, '-o', str(exe)], check=True, cwd=ROOT)
-    env = {**os.environ, 'TSAN_OPTIONS': 'halt_on_error=1:exitcode=66'} if tsan else None
+    env = {**os.environ, 'TSAN_OPTIONS': 'halt_on_error=1:exitcode=66'} if sanitizer == 'thread' else None
     return subprocess.run([str(exe)], capture_output=True, text=True, cwd=ROOT, env=env, timeout=60)
 
 
@@ -83,12 +94,12 @@ def fence_protocol(source):
                                     str(source), '-o', '-'], cwd=ROOT, text=True)
     required = {
         'actr_pub': (
-            r'store atomic [^\n]*@g_actr_seq monotonic', r'fence release\b',
-            r'store atomic [^\n]*@g_actr_n monotonic', r'store atomic [^\n]*@g_actr_seq release',
+            r'store atomic [^\n]*@g_actr monotonic', r'fence release\b',
+            r'store atomic [^\n]*getelementptr[^\n]*@g_actr[^\n]* monotonic', r'store atomic [^\n]*@g_actr release',
         ),
         'actr_any': (
-            r'load atomic [^\n]*@g_actr_seq acquire', r'load atomic [^\n]*@g_actr_n monotonic',
-            r'fence acquire\b', r'load atomic [^\n]*@g_actr_seq monotonic',
+            r'load atomic [^\n]*@g_actr acquire', r'load atomic [^\n]*getelementptr[^\n]*@g_actr[^\n]* monotonic',
+            r'fence acquire\b', r'load atomic [^\n]*@g_actr monotonic',
         ),
     }
     failures = []
@@ -101,14 +112,14 @@ def fence_protocol(source):
     return failures
 
 
-def concurrent_checks(tsan):
+def concurrent_checks(sanitizer):
     source = ROOT / RES
     original = source.read_text()
-    concurrent = run_concurrent(source, 'concurrent-tsan' if tsan else 'concurrent', tsan)
+    concurrent = run_concurrent(source, 'concurrent-' + sanitizer if sanitizer else 'concurrent', sanitizer)
     if concurrent.returncode or 'WARNING: ThreadSanitizer' in concurrent.stderr:
         raise SystemExit(concurrent.stdout + concurrent.stderr)
-    print(('TSan：' if tsan else '') + concurrent.stdout.strip(), flush=True)
-    if tsan and fence_protocol(source):
+    print(concurrent.stdout.strip(), flush=True)
+    if sanitizer == 'thread' and fence_protocol(source):
         raise SystemExit('发布端与读取端的 LLVM IR 内存序不符')
 
     print('【负对照开始】', flush=True)
@@ -118,7 +129,14 @@ def concurrent_checks(tsan):
     if result.returncode == 0 or '奇数快照必须回退' not in result.stderr:
         raise SystemExit('撤掉奇数检查未命中预期断言\n' + result.stdout + result.stderr)
     print('撤掉奇数检查：命中「奇数快照必须回退」', flush=True)
-    if tsan:
+    for i, (name, old, new, want) in enumerate(envelope_mutations):
+        mutant = OUT / f'envelope-m{i}.c'
+        mutant.write_text(replace_once(original, old, new))
+        result = run_concurrent(mutant, f'envelope-m{i}')
+        if result.returncode == 0 or want not in result.stderr:
+            red_exit(f'{name}：未命中 {want}', result)
+        print(f'{name}：命中「{want}」', flush=True)
+    if sanitizer == 'thread':
         for symbol, order in [('actr_pub', 'RELEASE'), ('actr_any', 'ACQUIRE')]:
             mutant = OUT / f'no-fence-{order.lower()}.c'
             mutant.write_text(replace_once(original, f'    __atomic_thread_fence(__ATOMIC_{order});\n', ''))
@@ -131,9 +149,11 @@ def concurrent_checks(tsan):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--concurrent-only', action='store_true')
-    parser.add_argument('--tsan', action='store_true', help='用 Clang TSan 并核对 LLVM IR 内存序')
+    san = parser.add_mutually_exclusive_group()
+    san.add_argument('--tsan', action='store_const', const='thread', dest='sanitizer', help='用 Clang TSan 并核对 LLVM IR 内存序')
+    san.add_argument('--asan', action='store_const', const='address,undefined', dest='sanitizer', help='用 Clang ASan/UBSan')
     args = parser.parse_args()
-    concurrent_checks(args.tsan)
+    concurrent_checks(args.sanitizer)
     if args.concurrent_only:
         return
     for x in srcs:

@@ -78,7 +78,7 @@ static pthread_cond_t g_land_cv = PTHREAD_COND_INITIALIZER;
 static nvn_hmap g_shadow = {.klen = 8};   // 池起点 → struct shadow *
 static uint64_t g_sync_bytes, g_sync_runs;
 static nvn_gpu_buf g_null_storage;
-static int g_gw_live;   // 所有池的未落地登记数（含正在落地的项）
+_Alignas(64) static int g_gw_live;   // 所有池的未落地登记数（含正在落地的项）
 // 有未落地 GPU 写的池（ngw > 0；正在落地的项也在 ngw 里）。rp_buf_gpu_pending 每个常量缓冲问一次、一帧上万次，
 // 绝大多数所在的池根本没有未落地的写：先比这几个池的范围，都不相交就不必找池、查镜像表。持 g_bmu 读写。
 static struct shadow **g_act; static int g_nact, g_cact, g_act_all;   // g_act_all：表长不了（内存不足），之后一律走完整判定
@@ -86,18 +86,55 @@ static struct shadow **g_act; static int g_nact, g_cact, g_act_all;   // g_act_a
 //   回放线程上这把锁的加解锁约占 4%。写者都已持 g_bmu：每次改表后按序号锁（seqlock）发布一份 [起点, 长度] 表；
 //   读者不加锁读，读前读后序号相同且为偶数才用，否则回落锁内原判定。表满（> ACTR_N）或 g_act_all 时发布「一律走完整判定」。
 #define ACTR_N 64
-static uint64_t g_actr_lo[ACTR_N], g_actr_sz[ACTR_N]; static int g_actr_n; static unsigned g_actr_seq;   // g_actr_n：-1 = 一律相交
+struct actr_range { uint64_t lo, sz; };
+static struct {
+    unsigned seq;
+    int n;   // -1 = 一律相交
+    uint64_t min_lo, max_last;
+    _Alignas(64) struct actr_range ranges[ACTR_N];
+} g_actr;
+#if defined(__aarch64__) && defined(__clang__)
+#if !__has_feature(thread_sanitizer) && !__has_feature(address_sanitizer)
+#define ACTR_PAIR_LOAD 1
+#endif
+#endif
+static inline struct actr_range actr_load(const struct actr_range *r) {
+    struct actr_range out;
+#ifdef ACTR_PAIR_LOAD
+    // 两次对齐的 64 位读可由 ldp 一起发出。两半来自同一版由调用方的序号前后验保证。
+    __asm__ volatile("ldp %0, %1, %2" : "=&r"(out.lo), "=&r"(out.sz) : "Q"(*r) : "memory");
+#else
+    // 保留可移植的原子读，让消毒器看得到快照的访问。
+    out.lo = __atomic_load_n(&r->lo, __ATOMIC_RELAXED);
+    out.sz = __atomic_load_n(&r->sz, __ATOMIC_RELAXED);
+#endif
+    return out;
+}
 static void actr_pub(void) {   // 持 g_bmu
-    const unsigned q = __atomic_load_n(&g_actr_seq, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_actr_seq, q + 1, __ATOMIC_RELAXED);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
     const int n = g_act_all || g_nact > ACTR_N ? -1 : g_nact;
+    struct actr_range ranges[ACTR_N];
+    uint64_t max_last = 0;
     for (int i = 0; i < n; i++) {
-        __atomic_store_n(&g_actr_lo[i], (uint64_t)(uintptr_t)g_act[i]->mem, __ATOMIC_RELAXED);
-        __atomic_store_n(&g_actr_sz[i], g_act[i]->size, __ATOMIC_RELAXED);
+        const struct actr_range r = {(uint64_t)(uintptr_t)g_act[i]->mem, g_act[i]->size};
+        int j = i;
+        while (j && ranges[j - 1].lo > r.lo) { ranges[j] = ranges[j - 1]; j--; }
+        ranges[j] = r;
+        // 活动池至少有一笔写，大小非零。存最后一个字节，允许包络覆盖 UINT64_MAX。
+        const uint64_t tail = r.sz - 1;
+        const uint64_t last = tail > UINT64_MAX - r.lo ? UINT64_MAX : r.lo + tail;
+        if (last > max_last) max_last = last;
     }
-    __atomic_store_n(&g_actr_n, n, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_actr_seq, q + 2, __ATOMIC_RELEASE);
+    const unsigned q = __atomic_load_n(&g_actr.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_actr.seq, q + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    for (int i = 0; i < n; i++) {
+        __atomic_store_n(&g_actr.ranges[i].lo, ranges[i].lo, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_actr.ranges[i].sz, ranges[i].sz, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&g_actr.min_lo, n > 0 ? ranges[0].lo : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_actr.max_last, max_last, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_actr.n, n, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_actr.seq, q + 2, __ATOMIC_RELEASE);
 }
 static void act_add(struct shadow *s) {
     if (s->act) return;
@@ -1229,8 +1266,9 @@ int rp_buf_gpu_unlanded(void) { pthread_mutex_lock(&g_bmu); const int n = g_gw_l
 #else
 #define NVK_GWP_SEQ_DEFAULT 0
 #endif
-static _Atomic int g_gwp_seq = -1; static unsigned g_gwp_k;   // 开关 nvk_gwp_seq 的缓存与读取计数（每 4096 次重读，局内可切）
-uint64_t rp_gwp_seq_hits;   // 无锁快照答出的次数（单测用）
+static _Atomic int g_gwp_seq = -1;
+_Alignas(64) static unsigned g_gwp_k;   // 每 4096 次重读开关，频繁写的计数与快照分开
+_Alignas(64) uint64_t rp_gwp_seq_hits;   // 无锁快照答出的次数（单测用）
 void rp_gwp_seq_test_reset(void) { atomic_store_explicit(&g_gwp_seq, -1, memory_order_relaxed); }
 // 1 可能相交（包含表满），0 无相交，-1 由调用方按原路径持锁初筛。
 static int actr_any(uint64_t addr, uint64_t len) {
@@ -1241,16 +1279,27 @@ static int actr_any(uint64_t addr, uint64_t len) {
         atomic_store_explicit(&g_gwp_seq, enabled, memory_order_relaxed);
     }
     if (!enabled) return -1;
-    const unsigned q = __atomic_load_n(&g_actr_seq, __ATOMIC_ACQUIRE);
+    const unsigned q = __atomic_load_n(&g_actr.seq, __ATOMIC_ACQUIRE);
     if (q & 1) return -1;
-    const int n = __atomic_load_n(&g_actr_n, __ATOMIC_RELAXED);
+    const int n = __atomic_load_n(&g_actr.n, __ATOMIC_RELAXED);
     int any = n < 0;
-    for (int i = 0; i < n && i < ACTR_N && !any; i++) {
-        const uint64_t lo = __atomic_load_n(&g_actr_lo[i], __ATOMIC_RELAXED), sz = __atomic_load_n(&g_actr_sz[i], __ATOMIC_RELAXED);
-        any = addr >= lo ? addr - lo < sz : lo - addr < len;
+    if (n > 0) {
+        const uint64_t min_lo = __atomic_load_n(&g_actr.min_lo, __ATOMIC_RELAXED);
+        const uint64_t max_last = __atomic_load_n(&g_actr.max_last, __ATOMIC_RELAXED);
+        if (addr <= max_last && (addr >= min_lo || min_lo - addr < len)) {
+            for (int i = 0; i < n; i++) {
+#ifdef S2A_TEST_ACTR_SCAN
+                void rp_test_actr_visit(void);
+                rp_test_actr_visit();
+#endif
+                const struct actr_range r = actr_load(&g_actr.ranges[i]);
+                if (addr < r.lo) { any = r.lo - addr < len; break; }   // 后续池起点只会更大
+                if (addr - r.lo < r.sz) { any = 1; break; }
+            }
+        }
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    if (__atomic_load_n(&g_actr_seq, __ATOMIC_RELAXED) != q) return -1;
+    if (__atomic_load_n(&g_actr.seq, __ATOMIC_RELAXED) != q) return -1;
     __atomic_store_n(&rp_gwp_seq_hits, __atomic_load_n(&rp_gwp_seq_hits, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);   // 单测读数，不用原子加
     return any;
 }
