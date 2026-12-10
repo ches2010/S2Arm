@@ -7,10 +7,130 @@
 //   * rt_fresh：当帧成员（clear 标过）；跨帧清空；serial==0 答 1（iOS NULL 语义）。
 #include "nvn_first_use.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int fails, checks;
 #define CHECK(cond, what) do { checks++; if (!(cond)) { printf("FAIL: %s\n", what); fails++; } } while (0)
+
+#ifdef S2A_TEST_RT_MARK_PROBE
+#include <pthread.h>
+static unsigned insert_calls;
+void s2a_fu_test_insert(void) { insert_calls++; }
+static void expect_inserts(unsigned expected, const char *what) {
+    if (insert_calls != expected)
+        printf("insert calls expected=%u actual=%u\n", expected, insert_calls);
+    CHECK(insert_calls == expected, what);
+    insert_calls = 0;
+}
+#else
+static void expect_inserts(unsigned expected, const char *what) { (void)expected; (void)what; }
+#endif
+
+static void seen_counts(unsigned fresh, unsigned serials, unsigned storage, const char *what) {
+    uint32_t f, s, m;
+    s2a_fu_rt_stats(&f, &s, &m);
+    CHECK(f == fresh && s == serials && m == storage, what);
+}
+
+static void mark_mrt(uint64_t frame) {
+    for (uint64_t i = 1; i <= 9; i++) s2a_fu_rt_mark_seen(i, 0x1000 * i, 32 + i, frame);
+}
+
+static void rt_mark_cache(void) {
+#ifdef S2A_TEST_RT_MARK_PROBE
+    insert_calls = 0;
+#endif
+    s2a_fu_rt_reset();
+    for (uint64_t i = 1; i <= 9; i++) s2a_fu_rt_mark_fresh(i, 10);
+    expect_inserts(9, "initial fresh entries");
+    mark_mrt(10);
+    expect_inserts(18, "initial MRT marks reach both tables");
+    for (int i = 0; i < 256; i++) mark_mrt(10);
+    expect_inserts(0, "same-frame repeated MRT marks do not probe history");
+    seen_counts(9, 9, 9, "repeated MRT leaves full history and fresh counts intact");
+    CHECK(!s2a_fu_rt_seen_steady(1, 0x1000, 33, 10), "repeated same-frame MRT does not rotate prev");
+    mark_mrt(11);
+    expect_inserts(18, "forward frame refreshes both tables");
+    CHECK(s2a_fu_rt_seen_steady(1, 0, 0, 11) && s2a_fu_rt_seen_steady(55, 0x1000, 33, 11)
+          && !s2a_fu_rt_fresh_now(1, 11), "next frame steady by serial and by storage, fresh clears");
+    mark_mrt(10);
+    expect_inserts(18, "backward frame refreshes both tables");
+    CHECK(!s2a_fu_rt_seen_steady(1, 0x1000, 33, 10), "backward frame clears both histories");
+    s2a_fu_rt_reset();
+    s2a_fu_rt_tick(10);
+    mark_mrt(10);
+    expect_inserts(18, "reset and re-tick same frame invalidate fast entries");
+    seen_counts(0, 9, 9, "same frame after reset has rebuilt both tables");
+
+    s2a_fu_rt_reset();
+    s2a_fu_rt_mark_seen(1, 0x1000, 1, 20);
+    s2a_fu_rt_mark_seen(1, 0x2000, 1, 20);
+    seen_counts(0, 1, 2, "changed storage is recorded immediately");
+    s2a_fu_rt_mark_seen(1, 0x2000, 2, 20);
+    seen_counts(0, 1, 3, "changed format is recorded immediately");
+    s2a_fu_rt_mark_seen(64, 0x2000, 2, 20);
+    seen_counts(0, 2, 3, "colliding serial is recorded immediately");
+    s2a_fu_rt_mark_seen(1, 0x2000, 2, 20);
+    expect_inserts(10, "storage, format and colliding serial each reach the history");
+    seen_counts(0, 2, 3, "storage, format and colliding serial each count exactly once");
+    s2a_fu_rt_mark_seen(1, 0, UINT64_MAX, 20);
+    s2a_fu_rt_mark_seen(1, 0, UINT64_MAX, 20);
+    expect_inserts(1, "serial-only marks cache without a storage allocation");
+
+    s2a_fu_rt_reset();
+    for (uint64_t i = 1; i <= 1024; i++) s2a_fu_rt_mark_seen(i, 0, 0, 30);
+    expect_inserts(1024, "fill serial history");
+    s2a_fu_rt_mark_seen(1025, 0x9000, 9, 30);
+    s2a_fu_rt_mark_seen(1025, 0x9000, 9, 30);
+    expect_inserts(4, "saturated serial table does not cache a partial mark");
+    seen_counts(0, 1024, 1, "saturated serial table still allows the storage mark");
+
+    s2a_fu_rt_reset();
+    for (uint64_t i = 1; i <= 1024; i++) s2a_fu_rt_mark_seen(1, i, 0, 40);
+    expect_inserts(2048, "fill storage history");
+    s2a_fu_rt_mark_seen(2, 1025, 0, 40);
+    s2a_fu_rt_mark_seen(2, 1025, 0, 40);
+    expect_inserts(4, "saturated storage table does not cache a partial mark");
+    seen_counts(0, 2, 1024, "saturated storage table still allows the serial mark");
+}
+
+#ifdef S2A_TEST_RT_MARK_EPOCH
+void s2a_fu_test_epoch(uint64_t epoch);
+static void rt_epoch_wrap(void) {
+    s2a_fu_rt_reset();
+    s2a_fu_test_epoch(0);
+    s2a_fu_rt_mark_seen(23, 0xB000, 7, 50);
+    expect_inserts(2, "epoch 1 recorded in both tables");
+    s2a_fu_test_epoch(UINT64_MAX);
+    s2a_fu_rt_tick(51);
+    s2a_fu_rt_mark_seen(23, 0xB000, 7, 51);
+    expect_inserts(2, "epoch wrap invalidates numerically equal old entries");
+    CHECK(s2a_fu_rt_seen_steady(23, 0xB000, 7, 51), "epoch wrap keeps two-frame history");
+}
+#endif
+
+#ifdef S2A_TEST_RT_MARK_PROBE
+static pthread_mutex_t submit = PTHREAD_MUTEX_INITIALIZER;
+static void *submit_worker(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 128; i++) {
+        pthread_mutex_lock(&submit);
+        mark_mrt(70);
+        pthread_mutex_unlock(&submit);
+    }
+    return NULL;
+}
+static void rt_serialized_workers(void) {
+    s2a_fu_rt_reset();
+    pthread_t workers[2];
+    for (int i = 0; i < 2; i++)
+        if (pthread_create(&workers[i], NULL, submit_worker, NULL)) abort();
+    for (int i = 0; i < 2; i++) if (pthread_join(workers[i], NULL)) abort();
+    expect_inserts(18, "two callers serialized by submit lock probe one MRT batch");
+    seen_counts(0, 9, 9, "serialized callers preserve history");
+}
+#endif
 
 int main(void) {
     /* ---- 判定表 ---- */
@@ -113,6 +233,14 @@ int main(void) {
     /* serial==0 答 1（iOS NULL 目标语义：没有目标不挡跳绘） */
     CHECK(s2a_fu_rt_fresh_now(0, 200) && s2a_fu_rt_seen_steady(0, 0, 0, 200),
           "serial==0 → fresh/steady 都答 1");
+
+    rt_mark_cache();
+#ifdef S2A_TEST_RT_MARK_EPOCH
+    rt_epoch_wrap();
+#endif
+#ifdef S2A_TEST_RT_MARK_PROBE
+    rt_serialized_workers();
+#endif
 
     printf("%s: %d checks, %d failures\n", fails ? "FAIL" : "PASS", checks, fails);
     return fails ? 1 : 0;

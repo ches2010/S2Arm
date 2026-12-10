@@ -22,6 +22,20 @@ static struct s2a_fu_slot g_seen_mem[S2A_FU_RT_CAP];/* {mem,fmt} → last two fr
 static uint64_t g_rt_frame;                          /* last ticked frame */
 static int g_rt_valid;
 
+/* 同帧只追加履历，重复写同一帧 tag 不改变 last/prev。与履历共用提交线程所有权。 */
+enum { S2A_FU_SEEN_CACHE_N = 64 };
+static struct s2a_fu_seen_cache_entry {
+    uint64_t epoch, serial, storage_key, fmt;
+} g_seen_cache[S2A_FU_SEEN_CACHE_N];
+static uint64_t g_seen_cache_epoch;
+
+static void s2a_fu_seen_cache_advance(void) {
+    if (!++g_seen_cache_epoch) {
+        memset(g_seen_cache, 0, sizeof g_seen_cache);
+        g_seen_cache_epoch = 1;
+    }
+}
+
 static uint32_t s2a_fu_tag(uint64_t frame) { return (uint32_t)(frame + 1); }   /* +1：0 留给空槽/未画 */
 
 static uint32_t s2a_fu_hash(uint64_t k1, uint64_t k2) {
@@ -55,6 +69,7 @@ void s2a_fu_rt_reset(void) {
     memset(g_seen, 0, sizeof g_seen);
     memset(g_seen_mem, 0, sizeof g_seen_mem);
     g_rt_valid = 0;
+    s2a_fu_seen_cache_advance();
 }
 
 void s2a_fu_rt_tick(uint64_t frame) {
@@ -79,6 +94,7 @@ void s2a_fu_rt_tick(uint64_t frame) {
     }
     g_rt_frame = frame;
     g_rt_valid = 1;
+    s2a_fu_seen_cache_advance();
 }
 
 void s2a_fu_rt_mark_fresh(uint64_t serial, uint64_t frame) {
@@ -88,17 +104,30 @@ void s2a_fu_rt_mark_fresh(uint64_t serial, uint64_t frame) {
     if (s) s->last = s2a_fu_tag(frame);
 }
 
-void s2a_fu_rt_mark_seen(uint64_t serial, uint64_t storage_key, uint64_t fmt, uint64_t frame) {
-    if (!serial) return;
+/* 两张大表走独立慢路，命中时不为哈希探测保留栈帧。 */
+static __attribute__((noinline)) void s2a_fu_rt_mark_seen_slow(uint64_t serial, uint64_t storage_key, uint64_t fmt,
+                                                              uint64_t frame, struct s2a_fu_seen_cache_entry *e) {
     s2a_fu_rt_tick(frame);
     const uint32_t f = s2a_fu_tag(frame);
     struct s2a_fu_slot *s = s2a_fu_insert(g_seen, serial, 0);
     /* iOS rt_seen_put：同帧重复 mark 不滚动 prev。 */
     if (s && s->last != f) { s->prev = s->last; s->last = f; }
+    struct s2a_fu_slot *m = NULL;
     if (storage_key) {
-        struct s2a_fu_slot *m = s2a_fu_insert(g_seen_mem, storage_key, fmt);
+        m = s2a_fu_insert(g_seen_mem, storage_key, fmt);
         if (m && m->last != f) { m->prev = m->last; m->last = f; }
     }
+    /* 满表只可能写成一边；保留下次重试原表的行为。 */
+    if (s && (!storage_key || m)) *e = (struct s2a_fu_seen_cache_entry){g_seen_cache_epoch, serial, storage_key, fmt};
+}
+
+void s2a_fu_rt_mark_seen(uint64_t serial, uint64_t storage_key, uint64_t fmt, uint64_t frame) {
+    if (!serial) return;
+    const unsigned i = (unsigned)(serial ^ (serial >> 6)) & (S2A_FU_SEEN_CACHE_N - 1);
+    struct s2a_fu_seen_cache_entry *e = &g_seen_cache[i];
+    if (g_rt_valid && frame == g_rt_frame && e->epoch == g_seen_cache_epoch &&
+        e->serial == serial && e->storage_key == storage_key && e->fmt == fmt) return;
+    s2a_fu_rt_mark_seen_slow(serial, storage_key, fmt, frame, e);
 }
 
 int s2a_fu_rt_fresh_now(uint64_t serial, uint64_t frame) {
