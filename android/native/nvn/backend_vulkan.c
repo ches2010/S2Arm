@@ -553,6 +553,7 @@ struct nvn_gpu_cmd_s {
     nvn_gpu_slice deswizzle_scratch;   // GPU 中间输出，拷到贴图后可在本段重用；由 arena 持有到段完成
     uint64_t deswizzle_scratch_bytes;
     VkCommandPool pool;
+    uint32_t cmd_pool_uses, recorded_draws;
     VkDescriptorPool dpool;                  // 当前在分配的描述符池
     VkDescriptorPool *dpools_full;           // 已经分满的池：里面的组还被已录制的命令引用，段完成时一并销毁
     uint32_t ndpools_full, dpools_full_cap;
@@ -1173,7 +1174,14 @@ static struct nvn_gpu_tex_s *bind_tex_of(const nvn_gpu_binding *b) {
 // 表有上限（多出来的照旧销毁），会话收尾全部销毁。诊断开关 nvk_seg_reuse=0 关掉（同一局里对照用），缺省开。
 // 段内描述符组备忘表（desc_memo，DESC_MEMO_N 项）也进同一套回收：段完成时整块留下，下一段取出清零再用，省掉每段一次大块 calloc / free。
 enum { SEGPOOL_CMD_N = 32, SEGPOOL_DESC_N = 64, SEGPOOL_MEMO_N = 8 };
-static struct { VkCommandPool pool; VkCommandBuffer cb, init_cb; } g_seg_cmd[SEGPOOL_CMD_N];
+enum { CMD_POOL_RELEASE_USES = 32, CMD_POOL_RELEASE_DRAWS = 512 };
+struct seg_cmd_entry {
+    VkCommandPool pool;
+    VkCommandBuffer cb, init_cb;
+    uint32_t uses;
+    int large;
+};
+static struct seg_cmd_entry g_seg_cmd[SEGPOOL_CMD_N];
 static VkDescriptorPool g_seg_desc[SEGPOOL_DESC_N];
 static struct desc_memo *g_seg_memo[SEGPOOL_MEMO_N];
 static uint32_t g_seg_ncmd, g_seg_ndesc, g_seg_nmemo; static uint64_t g_seg_hit_cmd, g_seg_hit_desc;
@@ -1195,27 +1203,42 @@ void nvn_gpu_seg_cost_take(uint64_t out[SEGC_DIAG_FIRST]) {
 // 弱链接[androiddraw]：nvn_vk_diag_longframe_take
 #include "backend_vulkan_diag.inc"
 static uint64_t now_ns(void);
-static int seg_take_cmd(VkCommandPool *pool, VkCommandBuffer *cb, VkCommandBuffer *init_cb) {
+static int seg_take_cmd(struct nvn_gpu_cmd_s *c) {
     const uint64_t t0 = now_ns();
-    int ok = 0;
+    struct seg_cmd_entry entry = {0};
     pthread_mutex_lock(&g_seg_mu);
-    if (g_seg_ncmd) { g_seg_ncmd--; *pool = g_seg_cmd[g_seg_ncmd].pool; *cb = g_seg_cmd[g_seg_ncmd].cb; *init_cb = g_seg_cmd[g_seg_ncmd].init_cb; g_seg_hit_cmd++; ok = 1; }
+    if (g_seg_ncmd) { entry = g_seg_cmd[--g_seg_ncmd]; g_seg_hit_cmd++; }
     pthread_mutex_unlock(&g_seg_mu);
-    // 重置放在取用的这一刻、由要用它的线程做：放回时（完成线程）就重置的话，两条线程会在驱动里抢同一把锁，
-    // 真机上「交后端」从 0.4 涨到 1.5–2.2 毫秒 / 帧
-    if (ok && vkResetCommandPool(g.d, *pool, 0) != VK_SUCCESS) { vkDestroyCommandPool(g.d, *pool, NULL); *pool = VK_NULL_HANDLE; *cb = VK_NULL_HANDLE; *init_cb = VK_NULL_HANDLE; ok = 0; }
+    // 仍在取用线程上重置。普通 reset 可让驱动留住历史录制内存，定期及大段后释放这些块。
+    if (entry.pool) {
+        VkCommandPoolResetFlags flags = 0;
+        if (++entry.uses >= CMD_POOL_RELEASE_USES || entry.large) {
+            flags = VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT;
+            entry.uses = 0;
+        }
+        if (vkResetCommandPool(g.d, entry.pool, flags) == VK_SUCCESS) {
+            c->pool = entry.pool; c->cb = entry.cb; c->init_cb = entry.init_cb;
+            c->cmd_pool_uses = entry.uses;
+        } else vkDestroyCommandPool(g.d, entry.pool, NULL);
+    }
     __atomic_fetch_add(&g_segc[SEGC_RESET_NS], now_ns() - t0, __ATOMIC_RELAXED);
-    return ok;
+    return c->pool != VK_NULL_HANDLE;
 }
-static void seg_give_cmd(VkCommandPool pool, VkCommandBuffer cb, VkCommandBuffer init_cb) {   // 这一段已经做完（或被放弃），池里没有在用的命令缓冲
-    if (!pool) return;
+static void seg_give_cmd(const struct nvn_gpu_cmd_s *c) {   // 已完成或放弃，池里没有在用的命令缓冲
+    if (!c->pool) return;
     int kept = 0;
-    if (cb && seg_reuse_on()) {
+    if (c->cb && seg_reuse_on()) {
         pthread_mutex_lock(&g_seg_mu);
-        if (!g_seg_closed && g_seg_ncmd < SEGPOOL_CMD_N) { g_seg_cmd[g_seg_ncmd].pool = pool; g_seg_cmd[g_seg_ncmd].cb = cb; g_seg_cmd[g_seg_ncmd].init_cb = init_cb; g_seg_ncmd++; kept = 1; }
+        if (!g_seg_closed && g_seg_ncmd < SEGPOOL_CMD_N) {
+            g_seg_cmd[g_seg_ncmd++] = (struct seg_cmd_entry){
+                .pool = c->pool, .cb = c->cb, .init_cb = c->init_cb, .uses = c->cmd_pool_uses,
+                .large = c->recorded_draws >= CMD_POOL_RELEASE_DRAWS,
+            };
+            kept = 1;
+        }
         pthread_mutex_unlock(&g_seg_mu);
     }
-    if (!kept) vkDestroyCommandPool(g.d, pool, NULL);   // 池同时回收它的命令缓冲
+    if (!kept) vkDestroyCommandPool(g.d, c->pool, NULL);
 }
 // #1504 诊断环：前置声明（钩子在环定义之前）
 static void s2a_dr_pool_create(VkDescriptorPool p);
@@ -2821,7 +2844,7 @@ static void finish_cmd(struct nvn_gpu_cmd_s *c, int executed) {
     }
     clr_cmd_free(c);   // 先解除旧命令的管线依赖，再把命令池交给另一线程复用
     dtx_cmd_free(c);
-    seg_give_cmd(c->pool, c->cb, c->init_cb);
+    seg_give_cmd(c);
     free(c->refs);
     free(c->refseen);
     free(c->staging);
@@ -9157,7 +9180,10 @@ static inline int diag_draw_mode(void) {
     return g_diag_draw_mode;
 }
 #define DIAG_DRAW(call) do { \
-    if (__builtin_expect(dm != 1, 1)) { call; if (__builtin_expect(dm == 2, 0)) { call; } } \
+    if (__builtin_expect(dm != 1, 1)) { \
+        call; c->recorded_draws++; \
+        if (__builtin_expect(dm == 2, 0)) { call; c->recorded_draws++; } \
+    } \
 } while (0)
 
 void nvn_gpu_draw(nvn_gpu_cmd ch, const nvn_gpu_draw_args *a) {
@@ -11908,7 +11934,7 @@ nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gp
     pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
     pci.queueFamilyIndex = g.dev->queue_family;
-    if (!seg_reuse_on() || !seg_take_cmd(&c->pool, &c->cb, &c->init_cb)) {   // 空闲表里没有：新建一个池和它的命令缓冲
+    if (!seg_reuse_on() || !seg_take_cmd(c)) {   // 空闲表里没有：新建一个池和它的命令缓冲
     OC(OC_CPOOL); __atomic_fetch_add(&g_segc[SEGC_NEWPOOL_N], 1, __ATOMIC_RELAXED);
     if (vkCreateCommandPool(g.d, &pci, NULL, &c->pool) != VK_SUCCESS) {
         free(c);
@@ -11964,6 +11990,7 @@ nvn_gpu_rc nvn_gpu_cmd_begin(const nvn_gpu_cmd_desc *d, nvn_gpu_cmd *out, nvn_gp
         c->q_used = calloc(d->occlusion_slots, 1);
         if (c->q_used && seg_reuse_on()) c->qpool = seg_take_q(d->occlusion_slots, VK_QUERY_TYPE_OCCLUSION);
         if (!c->q_used || (!c->qpool && vkCreateQueryPool(g.d, &qi, NULL, &c->qpool) != VK_SUCCESS)) {
+            if (c->tsq) vkDestroyQueryPool(g.d, c->tsq, NULL);  // 遮挡池失败
             free(c->q_used); vkDestroyCommandPool(g.d, c->pool, NULL); free(c);
             return fail(err, NVN_GPU_E_OOM, "遮挡查询池（%u 槽）创建失败", d->occlusion_slots);
         }
