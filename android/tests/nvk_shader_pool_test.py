@@ -62,6 +62,50 @@ def main():
         host_link.run(base + list(extra_flags) + [str(p) for p in src] + [strip, '-lm', '-o', str(exe)], check=True, timeout=60)
         return subprocess.run([str(exe), *args], capture_output=True, text=True, timeout=30, env=env)
 
+    if len(sys.argv) >= 2 and sys.argv[1] == '--input-sig':
+        mode = sys.argv[2:]
+        if mode not in ([], ['address'], ['thread'], ['mutants']):
+            raise ValueError('--input-sig [address|thread|mutants]')
+        flags = ['-DS2A_TEST_INPUT_SIG']
+        if mode in (['address'], ['thread']):
+            flags += ['-fsanitize=' + mode[0], '-fno-omit-frame-pointer', '-g']
+        fixture = ROOT/'android/tests/shader_input_sig_test.c'
+        result = run('input-sig', fixture,
+                     args=('--input-sig',), extra_flags=flags)
+        sys.stdout.write(result.stdout)
+        sys.stderr.write(result.stderr)
+        if result.returncode or mode != ['mutants']:
+            return result.returncode
+        variants = (
+            ('non-power-of-two', 'const int power_of_two = al && !(al & mask);',
+             'const int power_of_two = al != 0;', 'SSBO alignment matches modulo'),
+            ('last-ssbo-slot', '{ un = 1; um[st] |= 1u << i; }',
+             '{ un = 1; um[st] |= 1u << ((i + 1) & 15); }', 'used slot 15 unaligned'),
+            ('unshared-high-zero', '    if (!any) {\n        if (!g_high_zero_sig.ok',
+             '    if (0 && !any) {\n        if (!g_high_zero_sig.ok', 'zero high slots share one fact calculation'),
+            ('stale-high-zero', 'g_high_zero_sig.rg != rg',
+             '0', 'zero cache checks registry generation'),
+            ('last-combined-slot', 'handles_equal(c->h, rp_S.tex[st], 32)',
+             'handles_equal(c->h, rp_S.tex[st], 31)', 'combined cache sees low-ID zero nonzero handle'),
+            ('lost-zero-attributes', 'h *= sig_zero_run[16 - nattr];',
+             'h *= sig_zero_run[0];', 'input digest exactly matches prior field order'),
+        )
+        code = original.read_text()
+        print('【负对照开始】', flush=True)
+        for name, before, after, expected in variants:
+            assert code.count(before) == 1, name
+            source = out/f'input-sig-{name}.c'
+            source.write_text(code.replace(before, after))
+            harness = out/'input-sig-harness.c'
+            harness.write_text(fixture.read_text().replace('../native/gfx_plat/nvk_shader.c', str(source)))
+            result = run('input-sig-' + name, harness, args=('--input-sig',), extra_flags=flags)
+            assert result.returncode == 1 and 'FAIL: shader input signature: ' + expected in result.stderr, (
+                name, result.stdout, result.stderr)
+            print(f'{name}: expected assertion failure: {expected}', flush=True)
+        print('【负对照结束】', flush=True)
+        print(f'PASS: input signature and {len(variants)} targeted mutations')
+        return 0
+
     if sys.argv[1:] == ['--binding-index']:
         exe = out/'binding-index'
         tests = ROOT/'android/tests'
@@ -780,8 +824,9 @@ void main() {{
              'g_ubo_learned = 1;\n            red1("compile_failed", oc.summary);', 1, 'a rejection that taught a coordinate is a learning step'),
             ('gs-wrong-stage', 'src.stage = (nvn_gpu_stage)st;',
              'src.stage = st == 2 ? NVN_GPU_SH_FS : (nvn_gpu_stage)st;', 1, 'result loads VS FS and GS'),
-            ('gs-key-omitted', 'if (stages & (1u << st)) { uint64_t k; memcpy(&k, stage_key((unsigned)st), 8); MIX(k); }',
-             'if (st != 2 && (stages & (1u << st))) { uint64_t k; memcpy(&k, stage_key((unsigned)st), 8); MIX(k); }', 1, 'changed GS key recompiles'),
+            ('gs-key-omitted', 'for (uint32_t active = stages; active; active &= active - 1) MIX(stage_keys[__builtin_ctz(active)]);',
+             'for (uint32_t active = stages & ~(1u << 2); active; active &= active - 1) MIX(stage_keys[__builtin_ctz(active)]);', 1,
+             'changed GS key recompiles'),
             ('gs-texture-omitted', 'MIX(rp_tex_fact_sig(rp_S.tex[st], 32, rp_S.tex_base, rp_S.tex_pool_n));',
              'if (st != 2) MIX(rp_tex_fact_sig(rp_S.tex[st], 32, rp_S.tex_base, rp_S.tex_pool_n));', 1, 'changed GS texture fact recompiles'),
             ('gs-separate-fast-omitted', 'MIX(sep_fact_sig(st));',
@@ -859,7 +904,7 @@ void main() {{
             # 高槽（c2 字 72–86）事实、签名与图像优先：撤掉任一处，对应断言必须变红
             ('high-facts-withdraw', 'for (int slot = 0; slot < 8; slot++) {\n            long id = handles[slot]',
              'for (int slot = 0; slot < 0; slot++) {\n            long id = handles[slot]', 1, 'high-slot texture fact'),
-            ('high-signature-withdraw', 'MIX(graphics_high_fact_sig(st));', '(void)graphics_high_fact_sig;', 1,
+            ('high-signature-withdraw', 'MIX(graphics_high_fact_sig(st));', '(void)st; (void)graphics_high_fact_sig;', 1,
              'high-slot image precedence invalidates identity'),
             ('high-image-precedence-withdraw', 'rp_S.img[st][slot] ? rp_S.img[st][slot] : rp_S.tex[st][32 + slot]',
              'rp_S.tex[st][32 + slot]', 1, 'high-slot image precedence invalidates identity'),

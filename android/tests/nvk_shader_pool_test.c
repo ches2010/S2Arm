@@ -3147,7 +3147,18 @@ static int lp_gate_test(void) {
 #ifdef S2A_TEST_FILL_FACTS
 int fill_facts_case(int phase, FILE *bytes, int bench);
 #endif
+#ifdef S2A_TEST_INPUT_SIG
+void shader_input_sig_advance_registry(void) { fake_reg_generation++; }
+#endif
+
 int main(int argc, char **argv) {
+#ifdef S2A_TEST_INPUT_SIG
+    if (argc == 2 && !strcmp(argv[1], "--input-sig")) {
+        extern int shader_input_sig_test(void);
+        fake_reg_changes = 0;
+        return shader_input_sig_test();
+    }
+#endif
 #ifdef S2A_TEST_FILL_FACTS
     if (argc >= 3 && !strcmp(argv[1], "--fill-facts")) {
         FILE *bytes = fopen(argv[2], "wb");

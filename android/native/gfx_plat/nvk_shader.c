@@ -641,7 +641,15 @@ static const char *alpha_op(uint32_t func) {
     static const char *const names[] = {NULL, "Never", "Less", "Equal", "LessOrEqual", "Greater", "NotEqual", "GreaterOrEqual", "Always"};
     return func >= 1 && func <= 8 ? names[func] : "Always";
 }
-static int src1(unsigned f) { return f >= 0x10 && f <= 0x13; }
+static int src1(unsigned f) { return (f & ~3u) == 0x10u; }
+static int graphics_dual_source_blend(void) {
+    int dual = 0;
+    for (int i = 0; i < 8; i++) {
+        const blend_st *b = &rp_S.blend[i];
+        dual |= src1(b->src_rgb) | src1(b->dst_rgb) | src1(b->src_a) | src1(b->dst_a);
+    }
+    return dual;
+}
 
 // The request carries BUFFER facts so the compiler can distinguish them.
 static int request_texture_fact(uint32_t fmt, uint32_t target, uint32_t layers,
@@ -903,7 +911,7 @@ static void fill_facts(const struct rp_shader_req *q, const struct s2a_direct_co
     g->has_alpha_test = 1; g->alpha_test_compare = alpha_op(rp_S.color.alpha_func);
     g->has_alpha_to_coverage = 1; g->alpha_to_coverage_enable = rp_S.ms.a2c ? 1 : 0; g->alpha_to_coverage_dither = rp_S.ms.a2c_dither ? 1 : 0;
     g->has_blend = 1;
-    for (int i = 0; i < 8; i++) if (src1(rp_S.blend[i].src_rgb) || src1(rp_S.blend[i].dst_rgb) || src1(rp_S.blend[i].src_a) || src1(rp_S.blend[i].dst_a)) g->dual_source_blend = 1;
+    g->dual_source_blend = graphics_dual_source_blend();
     // 设备能把管线裁剪深度设成 [-1, 1]（CAP_DEPTH_CLIP_CTL）时现编也不改写 z，深度一律交给管线（rp_draw clip_neg1）：
     //   出包预编库的程序不改写 z，两条路必须同一种算法，否则同一几何的深度不逐位相等，先画深度、再按「深度相等」画的引擎
     //   在预编 / 现编程序混用时整块画不上（11-15 王国之泪用预编库整屏发暗，二分下去「两段同时开才坏」）
@@ -2148,12 +2156,24 @@ static int ssbo_used_slots_on(void) {
 // any = 阶段 0..4 里有没有绑过存储缓冲；un = 这个程序的编译结果会不会受存储缓冲非对齐影响（口径见上）。
 // nst = 程序的图形阶段数（vs / vs+fs / vs+fs+gs），阶段号即 NVN 阶段号；count 非 0 时记读数（只有 fill_facts 记）。
 // 返回 1 表示非对齐位因槽证明而清除，前台用它区分真正对齐的请求。
+static __attribute__((noinline)) int ssbo_unaligned(uint64_t addr, uint32_t alignment) {
+    return addr % alignment != 0;
+}
 static int gfx_ssbo_align(const struct rp_shader_req *q, const struct s2a_direct_compile_context *pc, int nst, int count, int *any_out, int *un_out) {
     const uint32_t al = pc->storage_buffer_offset_alignment;
+    const uint64_t mask = al - 1u;
+    const int power_of_two = al && !(al & mask);
     int any = 0, un = 0; uint32_t um[5] = {0, 0, 0, 0, 0};   // um[阶段]：这个阶段上地址非 0 又不对齐的槽位集合
-    for (int st = 0; st < 5; st++) for (int i = 0; i < 16; i++) if (rp_S.ssbo[st][i].addr) {
+    for (int st = 0; st < 5; st++) {
+        const p_bind_buf *slots = rp_S.ssbo[st];
+        uint64_t addr_or = 0;
+        for (int i = 0; i < 16; i++) addr_or |= slots[i].addr;
+        if (!addr_or) continue;
         any = 1;
-        if (al && rp_S.ssbo[st][i].addr % al) { un = 1; um[st] |= 1u << i; }
+        // 2 的幂对齐时，地址的 OR 只要低位全零，整段都对齐。
+        if (!al || (power_of_two && !(addr_or & mask))) continue;
+        for (int i = 0; i < 16; i++)
+            if (power_of_two ? (slots[i].addr & mask) != 0 : ssbo_unaligned(slots[i].addr, al)) { un = 1; um[st] |= 1u << i; }
     }
     *any_out = any;
     const int was_unaligned = un;
@@ -2961,11 +2981,16 @@ static uint64_t sep_fact_sig(int st) {
 // 会重算，不会把旧摘要配到新代号上。只在提交线程上用。
 struct comb_sig { uint64_t h[32], rg, sig; int base, pn; uint8_t ok; };
 static struct comb_sig g_comb_sig[6];   // 0..2 图形阶段，5 计算阶段
+static int handles_equal(const uint64_t *a, const uint64_t *b, int n) {
+    uint64_t diff = 0;
+    for (int i = 0; i < n; i++) diff |= a[i] ^ b[i];
+    return diff == 0;
+}
 static uint64_t combined_fact_sig(int st) {
     struct comb_sig *c = &g_comb_sig[st];
     const uint64_t rg = rp_tex_reg_gen();
     if (c->ok && c->rg == rg && c->base == (int)rp_S.tex_base && c->pn == (int)rp_S.tex_pool_n &&
-        !memcmp(c->h, rp_S.tex[st], sizeof c->h)) return c->sig;
+        handles_equal(c->h, rp_S.tex[st], 32)) return c->sig;
     g_sig_recomp++;
     c->sig = rp_tex_fact_sig(rp_S.tex[st], 32, rp_S.tex_base, rp_S.tex_pool_n);
     memcpy(c->h, rp_S.tex[st], sizeof c->h);
@@ -2974,11 +2999,26 @@ static uint64_t combined_fact_sig(int st) {
 }
 // 缓存有效高槽的事实摘要；被 image 遮住的 tex 变化不改变编译输入。
 static struct { uint64_t handles[8], rg, sig; int base, pn; uint8_t ok; } g_high_sig[RP_PROG_STAGES];
+static struct { uint64_t rg, sig; int base, pn, ok; } g_high_zero_sig;
 static uint64_t graphics_high_fact_sig(int st) {
-    uint64_t handles[8]; graphics_high_handles(st, handles);
     uint64_t rg = rp_tex_reg_gen();
+    uint64_t any = 0;
+    for (int slot = 0; slot < 8; slot++) any |= rp_S.img[st][slot] | rp_S.tex[st][32 + slot];
+    if (!any) {
+        if (!g_high_zero_sig.ok || g_high_zero_sig.rg != rg || g_high_zero_sig.base != (int)rp_S.tex_base ||
+            g_high_zero_sig.pn != (int)rp_S.tex_pool_n) {
+            // 句柄 0 仍指向池起点的贴图。生成和失效条件与普通高槽相同，答案可供各阶段共用。
+            static const uint64_t zero[8];
+            g_sig_recomp++;
+            g_high_zero_sig.sig = rp_tex_fact_sig(zero, 8, rp_S.tex_base, rp_S.tex_pool_n);
+            g_high_zero_sig.rg = rg; g_high_zero_sig.base = (int)rp_S.tex_base;
+            g_high_zero_sig.pn = (int)rp_S.tex_pool_n; g_high_zero_sig.ok = 1;
+        }
+        return g_high_zero_sig.sig;
+    }
+    uint64_t handles[8]; graphics_high_handles(st, handles);
     if (!g_high_sig[st].ok || g_high_sig[st].rg != rg || g_high_sig[st].base != (int)rp_S.tex_base ||
-        g_high_sig[st].pn != (int)rp_S.tex_pool_n || memcmp(g_high_sig[st].handles, handles, sizeof handles)) {
+        g_high_sig[st].pn != (int)rp_S.tex_pool_n || !handles_equal(g_high_sig[st].handles, handles, 8)) {
         g_sig_recomp++;
         g_high_sig[st].sig = rp_tex_fact_sig(handles, 8, rp_S.tex_base, rp_S.tex_pool_n);
         memcpy(g_high_sig[st].handles, handles, sizeof handles);
@@ -2987,23 +3027,53 @@ static uint64_t graphics_high_fact_sig(int st) {
     }
     return g_high_sig[st].sig;
 }
+
+// MIX(0) 只乘一次。合并连续空位，保留原摘要的位值与字段顺序。
+#define SIG_P UINT64_C(1099511628211)
+#define SIG_P2 (SIG_P * SIG_P)
+#define SIG_P4 (SIG_P2 * SIG_P2)
+#define SIG_P8 (SIG_P4 * SIG_P4)
+static const uint64_t sig_zero_run[17] = {
+    1, SIG_P, SIG_P2, SIG_P2 * SIG_P,
+    SIG_P4, SIG_P4 * SIG_P, SIG_P4 * SIG_P2, SIG_P4 * SIG_P2 * SIG_P,
+    SIG_P8, SIG_P8 * SIG_P, SIG_P8 * SIG_P2, SIG_P8 * SIG_P2 * SIG_P,
+    SIG_P8 * SIG_P4, SIG_P8 * SIG_P4 * SIG_P, SIG_P8 * SIG_P4 * SIG_P2,
+    SIG_P8 * SIG_P4 * SIG_P2 * SIG_P, SIG_P8 * SIG_P8,
+};
+#undef SIG_P8
+#undef SIG_P4
+#undef SIG_P2
 // with_tex_facts=0：不混入贴图槽事实——只给「身份粒度」诊断当分组键用（同一份着色器 = 同一组）。
-static uint64_t input_sig(const struct rp_shader_req *q, const struct s2a_direct_compile_context *pc, uint32_t stages, int with_tex_facts) {
+static uint64_t input_sig(const struct rp_shader_req *q, const struct s2a_direct_compile_context *pc,
+                          uint32_t stages, const uint64_t stage_keys[RP_PROG_STAGES], int with_tex_facts) {
     uint64_t h = 1469598103934665603ull;
-    #define MIX(v) do { h ^= (uint64_t)(v); h *= 1099511628211ull; } while (0)
+    #define MIX(v) do { h ^= (uint64_t)(v); h *= SIG_P; } while (0)
     // 来源登记冲突会毒化短键并推进代际；命中快表前也必须失效。
     MIX(s2a_source_epoch());
-    MIX(stages); MIX(rp_S.chmask.mask); MIX(q->prim); MIX(adv_blend_fact(q)); MIX(q->rt_count); for (int i = 0; i < 8; i++) MIX(q->rt_format[i]);
-    for (int st = 0; st < RP_PROG_STAGES; st++) if (stages & (1u << st)) { uint64_t k; memcpy(&k, stage_key((unsigned)st), 8); MIX(k); }
+    MIX(stages); MIX(rp_S.chmask.mask); MIX(q->prim); MIX(adv_blend_fact(q)); MIX(q->rt_count);
+    MIX(q->rt_format[0]);
+    uint32_t other_rt = 0;
+    for (int i = 1; i < 8; i++) other_rt |= q->rt_format[i];
+    if (!other_rt) h *= sig_zero_run[7];
+    else for (int i = 1; i < 8; i++) MIX(q->rt_format[i]);
+    for (uint32_t active = stages; active; active &= active - 1) MIX(stage_keys[__builtin_ctz(active)]);
     MIX(rp_S.color.alpha_func); { uint32_t ar; float r = rp_S.color.alpha_func >= 1 && rp_S.color.alpha_func <= 7 ? rp_S.alpha_ref : 0.0f; memcpy(&ar, &r, 4); MIX(ar); }
     MIX(rp_S.ms.a2c ? 1 : 0); MIX(rp_S.ms.a2c_dither ? 1 : 0);
-    { int dual = 0; for (int i = 0; i < 8; i++) if (src1(rp_S.blend[i].src_rgb) || src1(rp_S.blend[i].dst_rgb) || src1(rp_S.blend[i].src_a) || src1(rp_S.blend[i].dst_a)) dual = 1; MIX(dual); }
+    MIX(graphics_dual_source_blend());
     MIX(rp_depth_zero()); MIX(rp_origin_lower_left()); MIX(pc->shader_draw_parameters);
     { int any = 0, un = 0;
       const int unused = gfx_ssbo_align(q, pc, stage_nst(stages), 0, &any, &un);
       MIX(any); MIX(un | (unused << 1)); MIX(pc->storage_buffer_offset_alignment); }   // 真对齐与未用槽放行可能选用不同程序
-    MIX(rp_S.nattr); for (int i = 0; i < 16; i++) MIX(i < rp_S.nattr ? rp_S.attr[i].fmt : 0);
-    for (int st = 0; st < RP_PROG_STAGES; st++) if (stages & (1u << st)) { uint32_t m = 0; for (int i = 0; i < 16; i++) if (rp_S.ubo[st][i].size) m |= 1u << i; MIX(m); }
+    MIX(rp_S.nattr);
+    const int nattr = rp_S.nattr < 0 ? 0 : rp_S.nattr > 16 ? 16 : rp_S.nattr;
+    for (int i = 0; i < nattr; i++) MIX(rp_S.attr[i].fmt);
+    h *= sig_zero_run[16 - nattr];
+    for (uint32_t active = stages; active; active &= active - 1) {
+        const int st = __builtin_ctz(active);
+        uint32_t m = 0;
+        for (int i = 0; i < 16; i++) if (rp_S.ubo[st][i].size) m |= 1u << i;
+        MIX(m);
+    }
     MIX(rp_S.tex_pool_n); MIX(rp_S.samp_pool_n); MIX(rp_S.tf_on); MIX(rp_S.tex_base);
     if (with_tex_facts) {
         MIX(combined_fact_sig(0)); MIX(combined_fact_sig(1));
@@ -3013,12 +3083,17 @@ static uint64_t input_sig(const struct rp_shader_req *q, const struct s2a_direct
             MIX(rp_tex_fact_sig(rp_S.tex[st], 32, rp_S.tex_base, rp_S.tex_pool_n));
             MIX(sep_fact_sig(st));
         }
-        for (int st = 0; st < RP_PROG_STAGES; st++) if (stages & (1u << st)) MIX(graphics_high_fact_sig(st));
-        if (g_ubo_need_n) for (int st = 0; st < RP_PROG_STAGES; st++) if (stages & (1u << st)) MIX(ubo_fact_sig(st));
+        for (uint32_t active = stages; active; active &= active - 1) {
+            const int st = __builtin_ctz(active);
+            MIX(graphics_high_fact_sig(st));
+        }
+        if (g_ubo_need_n)
+            for (uint32_t active = stages; active; active &= active - 1) MIX(ubo_fact_sig(__builtin_ctz(active)));
     }
     #undef MIX
     return h;
 }
+#undef SIG_P
 static int resolve_slow(const struct rp_shader_req *q, const struct rp_prog **out, const struct s2a_direct_compile_context *pcp,
                         uint32_t stages, int nst, uint64_t group);
 
@@ -3108,12 +3183,16 @@ static int shader_resolve_graphics(const struct rp_shader_req *q, const struct r
             nvn_unimpl("shader", "geometry_topology_unimplemented", NULL); return -1;
         }
     }
-    for (uint32_t st2 = 0; st2 < 5; st2++) if ((stages >> st2 & 1) && !rp_shader_stage_key(st2, NULL)) { nvn_unimpl("shader", "stage_key_missing", NULL); return -1; }
+    uint64_t stage_keys[RP_PROG_STAGES];
+    for (uint32_t active = stages; active; active &= active - 1) {
+        const unsigned st = (unsigned)__builtin_ctz(active);
+        if (!rp_shader_stage_key(st, (uint8_t *)&stage_keys[st])) { nvn_unimpl("shader", "stage_key_missing", NULL); return -1; }
+    }
     if (!shader_texture_pool_ready()) return -1;
     struct s2a_direct_compile_context pc; memset(&pc, 0, sizeof pc);
     if (s2a_direct_provider_compile_context(&pc) || !pc.profile_json || !pc.profile_bytes) { nvn_unimpl("shader", "no_compile_context", NULL); return -1; }
-    uint64_t key = input_sig(q, &pc, stages, 1);
-    uint64_t group = idg_on() ? input_sig(q, &pc, stages, 0) : 0;   // 身份粒度诊断：同一份着色器的分组键
+    uint64_t key = input_sig(q, &pc, stages, stage_keys, 1);
+    uint64_t group = idg_on() ? input_sig(q, &pc, stages, stage_keys, 0) : 0;   // 身份粒度诊断：同一份着色器的分组键
     static int check = -1; if (check < 0) check = nvn_plat_flag("nvk_resolve_check", 0);
     g_cache_calls++;
     struct last_ent *le = last_find(key, pc.session, pc.generation);
@@ -3831,6 +3910,7 @@ void rp_shader_reset(void) {
     free(g_last_tab); g_last_tab = NULL;
     memset(g_comb_sig, 0, sizeof g_comb_sig);
     memset(g_high_sig, 0, sizeof g_high_sig);
+    g_high_zero_sig.ok = 0;
     free(g_sbu); g_sbu = NULL; g_sbu_cap = g_sbu_n = 0; g_sbu_on = -1;   // 「阶段键 → 用到的存储缓冲槽」缓存：随库走，换局 / 换库根不留旧答案；开关下一局重读
     memset(g_ubo_need, 0, sizeof g_ubo_need); g_ubo_need_n = 0; g_ubo_learned = 0; atomic_store(&g_ubo_default_fact, 0);
     memset(g_ubo_seed_seen, 0, sizeof g_ubo_seed_seen); atomic_store(&g_ubo_seeded, 0); atomic_store(&g_ubo_learnt, 0);   // 照库种坐标的「查过」表随坐标表一起清
