@@ -148,21 +148,21 @@ pool_objs = []
 pool_link = subprocess.run([sys.executable, str(ROOT / 'tools/weak_link_decl.py'), 'flags', 'replay'], check=True, capture_output=True, text=True).stdout.split() if sys.platform == 'darwin' else []
 
 
-def pool_build_others():
-    for x in pool_other:   # 不变的部分只编一次，每个变异体只重编 rp_entry.c 再链接
+def pool_build_others(test_source=pool_other[0]):
+    for x in [test_source, *pool_other[1:]]:   # 不变的部分只编一次，每个变异体只重编 rp_entry.c 再链接
         o = OUT / ('pool_obj_%s.o' % Path(x).stem)
         subprocess.run([CC, *pool_flags, '-c', str(ROOT / x), '-o', str(o)], check=True, cwd=ROOT)
         pool_objs.append(str(o))
 
 
-def run_pool(name, code):
+def run_pool(name, code, test_args=('docs/直连_Vulkan回放接线表.tsv',)):
     src = OUT / ('pool_%s.c' % name)
     src.write_text(code, encoding='utf-8')
     obj = OUT / ('pool_%s.o' % name)
     subprocess.run([CC, *pool_flags, '-c', str(src), '-o', str(obj)], check=True, cwd=ROOT)
     exe = OUT / ('pool_%s' % name)
     subprocess.run([CC, *pool_objs, str(obj), *pool_link, '-lm', '-o', str(exe)], check=True, cwd=ROOT)
-    return subprocess.run([str(exe), str(ROOT / 'docs/直连_Vulkan回放接线表.tsv')], capture_output=True, text=True, cwd=ROOT, timeout=180)
+    return subprocess.run([str(exe), *test_args], capture_output=True, text=True, cwd=ROOT, timeout=180)
 
 
 def expect_red(name, r, want):
@@ -182,8 +182,60 @@ def expect_red(name, r, want):
     print('  %s：已拦住（红在「%s」）' % (name, seen), flush=True)
 
 
+
+def run_pool_last(entry_src, mode):
+    global pool_flags, pool_link
+    baseline = mode == 'pool-last-base'
+    pool_flags += ['-I' + str(ROOT / 'graphics/nvn/tests')]
+    if mode == 'pool-last-asan':
+        sanitizer = ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
+        pool_flags += sanitizer
+        pool_link += sanitizer
+    setup = '''
+static unsigned test_pool_last_hits, test_pool_fallback;
+void rp_test_pool_last_counts(unsigned *hits, unsigned *fallback) {
+    *hits = test_pool_last_hits; *fallback = test_pool_fallback;
+}
+'''
+    last_enter = '        t->hits++;\n        if (mem) *mem = (const uint8_t *)(uintptr_t)last->a;'
+    next_lookup = ('    const pool_memo *const d = &t->l2[pool_l2_slot(addr)];' if 'POOL_MEMO_L2' in entry_src else
+                   '    for (unsigned j = 0; j < POOL_MEMO_N; j++) {')
+
+    def run_variant(name, source):
+        edits = [(next_lookup, '    test_pool_fallback++;\n' + next_lookup)]
+        if not baseline:
+            edits += [(last_enter, '        test_pool_last_hits++;\n' + last_enter)]
+        return run_pool(name, setup + mutate(source, edits, name), ())
+
+    pool_build_others('graphics/nvn/tests/t_pool_last_memo.c')
+    result = run_variant('last_positive', entry_src)
+    if baseline:
+        expect_red('修前跨页后级查找', result, 'cross_page_last')
+        print(result.stdout, end='')
+        print('PASS: 修前跨页扫描命中预期断言')
+        return
+    if result.returncode:
+        red_exit('池最近命中：正对照没过', result)
+    print(result.stdout, end='', flush=True)
+    if mode == 'pool-last-asan':
+        return
+    print('【负对照开始】', flush=True)
+    for name, old, new, want in [
+        ('撤掉最近命中', 'if (last->epoch == ep &&', 'if (0 && last->epoch == ep &&', 'cross_page_last'),
+        ('最近命中不比代际', 'if (last->epoch == ep &&', 'if (last->epoch != 0 &&', 'removed_epoch_misses'),
+        ('最近命中不比上界', ' && addr < last->lim &&', ' &&', 'nested_upper_bound'),
+        ('最近命中不比下界', ' && addr >= last->lo &&', ' &&', 'nested_lower_bound'),
+        ('最近命中不查长度', 'addr - last->a <= last->n && len <= last->n - (addr - last->a)', '1', 'inner_too_short'),
+    ]:
+        variant = mutate(entry_src, [(old, new)], name)
+        expect_red(name, run_variant('last_mutant', variant), want)
+    print('【负对照结束】')
+
 def main():
     only = sys.argv[1] if len(sys.argv) > 1 else ''
+    if only in ('pool-last', 'pool-last-base', 'pool-last-asan'):
+        source = Path(sys.argv[2]) if len(sys.argv) > 2 else ROOT / ENTRY
+        return run_pool_last(source.read_text(encoding='utf-8'), only)
     done = 0
     if only != 'pool':
         dirty_src = (ROOT / DIRTY).read_text(encoding='utf-8')

@@ -63,19 +63,20 @@ static struct { _Atomic uint64_t a, n, lo, lim, epoch; } g_pool_lh;
 // 线程内备忘（#974 问 3，维护者答「做」）：上面「上次命中的池」全局只有一格，而一笔绘制要在顶点池 / 常量缓冲池 / 索引池之间来回，
 // 那一格几乎总被别的池占着，多数查找仍然抢全局锁 + 二分（真机取样：rp_pool_find 占回放线程 2.6%，每帧约 4500 段）。
 // 每个线程多记 16 个池，命中时不抢锁、不碰任何共享的缓存行。
-// 键 = 地址区间 [a, lim)：池表按起点升序，二分的候选是「起点不超过地址的最后一个池」，区间内任何地址的候选都是这一个池；
+// 单格记最近命中的可答区间 [lo, lim)，同池跨页也能命中；lo、lim 都沿用锁内查找的嵌套池边界。
 // 命中后「装不装得下」用与锁内二分逐字相同的算术判，装不下就不算命中、照旧走锁内——答案与锁内二分逐位一致，不改任何返回值。
 // 代际：与上面同一个 g_pool_epoch（加池 / 删池都会推进）；记录发生在锁内，读到的代际与表同时成立；代际一变整张作废。
-typedef struct { uint64_t a, n, lo, lim, epoch; } pool_memo;   // 区间 [a, lim) 内的地址，二分候选都是起点 a、长 n 的这个池
+typedef struct { uint64_t a, n, lo, lim, epoch; } pool_memo;   // [lo, lim) 内装得下的请求可由起点 a、长 n 的池回答
 enum { POOL_MEMO_N = 16 };   // 2 的幂
 // 一个线程一份、整块放进同一个 _Thread_local 对象：每个 _Thread_local 变量在动态装载的 .so 里（安卓 dlopen 进来的游戏库）每次取址都要
 // 调一次 TLS 描述符的解析函数（linker64 里，约几十条指令、还要查 DTV 代际）。原先 memo 数组 / put / mru / hits / lookups / tick 是六个独立变量，
 // rp_pool_find 每次调用要解析五六次（真机取样 linker64 占回放线程 1.4%，样本全落在 rp_entry.c 取这几个变量的行上）；合成一个对象后每次调用只解析一次。
 typedef struct {
-    pool_memo memo[POOL_MEMO_N];
-    unsigned put, mru, tick;
+    pool_memo last;
+    unsigned tick, mru, put;
     uint64_t hits, lookups;
     uint64_t fast_hits;
+    pool_memo memo[POOL_MEMO_N];
 } pool_tls;
 static _Thread_local pool_tls g_pool_tls;
 static pool_tls g_pool_own;   // nvk_hot_cheap：回放主线程用的这一份，不经 TLS（见 rp_exec.c rp_hot_own）
@@ -83,12 +84,17 @@ int rp_hot_own(void);
 static pool_tls *pool_tls_cur(void) { return rp_hot_own() ? &g_pool_own : &g_pool_tls; }
 static int g_pool_memo_on = -1;   // nvn_plat_flag("nvk_pool_memo", 1)：缺省开；每 4096 次查找重读一次（release 包里直接是缺省）
 void rp_pool_memo_stats(uint64_t *hits, uint64_t *lookups) { const pool_tls *t = pool_tls_cur(); *hits = t->hits; *lookups = t->lookups; }   // 调用线程自己的累计
-static int pool_find_memo(pool_tls *const t, uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
-    int on = __atomic_load_n(&g_pool_memo_on, __ATOMIC_RELAXED);
-    if (on < 0 || !(++t->tick & 4095)) { on = nvn_plat_flag("nvk_pool_memo", 1) != 0; __atomic_store_n(&g_pool_memo_on, on, __ATOMIC_RELAXED); }
-    if (!on) return 0;
+static inline __attribute__((always_inline)) int pool_find_memo_ready(pool_tls *const t, uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
     t->lookups++;
     const uint64_t ep = __atomic_load_n(&g_pool_epoch, __ATOMIC_ACQUIRE);
+    const pool_memo *last = &t->last;
+    if (last->epoch == ep && addr >= last->lo && addr < last->lim &&
+        addr - last->a <= last->n && len <= last->n - (addr - last->a)) {
+        t->hits++;
+        if (mem) *mem = (const uint8_t *)(uintptr_t)last->a;
+        if (size) *size = last->n;
+        return 1;
+    }
     for (unsigned j = 0; j < POOL_MEMO_N; j++) {
         const unsigned i = (t->mru + j) & (POOL_MEMO_N - 1);   // 先看上次命中的那一项：相邻两次查找多半在同一个池
         const pool_memo *m = &t->memo[i];
@@ -97,9 +103,22 @@ static int pool_find_memo(pool_tls *const t, uint64_t addr, uint64_t len, const 
         t->mru = i; t->hits++;
         if (mem) *mem = (const uint8_t *)(uintptr_t)m->a;
         if (size) *size = m->n;
+        t->last = *m;
         return 1;
     }
     return 0;
+}
+// 属性只在首次及每 4096 次读取。常规查找无需为这次调用建栈。
+static __attribute__((noinline, cold)) int pool_find_memo_refresh(pool_tls *const t, uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
+    const int on = nvn_plat_flag("nvk_pool_memo", 1) != 0;
+    __atomic_store_n(&g_pool_memo_on, on, __ATOMIC_RELAXED);
+    return on ? pool_find_memo_ready(t, addr, len, mem, size) : 0;
+}
+static int pool_find_memo(pool_tls *const t, uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size) {
+    const int on = __atomic_load_n(&g_pool_memo_on, __ATOMIC_RELAXED);
+    if (on < 0 || !(++t->tick & 4095)) return pool_find_memo_refresh(t, addr, len, mem, size);
+    if (!on) return 0;
+    return pool_find_memo_ready(t, addr, len, mem, size);
 }
 static void pool_maxend_recompute(void) {   // caller holds g_mu; O(n) on add/del (pool count is in the hundreds, adds are rare)
     uint64_t m = 0;
@@ -142,7 +161,8 @@ static int pool_find_locked(uint64_t addr, uint64_t len, const uint8_t **mem, ui
     atomic_fetch_add_explicit(&g_pool_lh_seq, 1, memory_order_release);   // 偶数：发布完整快照
     if (__atomic_load_n(&g_pool_memo_on, __ATOMIC_RELAXED) > 0) {   // 备忘开着才记（关着时行为与改动前完全一致）
         pool_tls *const t = pool_tls_cur();
-        t->memo[t->put++ & (POOL_MEMO_N - 1)] = (pool_memo){b, sz, alo, lim, ep};
+        t->last = (pool_memo){b, sz, alo, lim, ep};
+        t->memo[t->put++ & (POOL_MEMO_N - 1)] = t->last;
     }
     return 1;
 }

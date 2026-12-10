@@ -1214,7 +1214,7 @@ static void t_pool_many(void) {
 int rp_pool_find(uint64_t addr, uint64_t len, const uint8_t **mem, uint64_t *size);   // rp_entry.c（rp_draw.c 也是就地声明）
 typedef struct { uint64_t a, n; int live; } pm_ref_t;
 enum { PM_SLOTS = 24 };
-static pm_ref_t g_pmr[PM_SLOTS]; static uint8_t g_pm_arena[0x10000];
+static pm_ref_t g_pmr[PM_SLOTS]; static _Alignas(4096) uint8_t g_pm_arena[0x10000];
 static int pm_ref_find(uint64_t addr, uint64_t len, uint64_t *a, uint64_t *n) {
     int cand = -1;
     for (int i = 0; i < PM_SLOTS; i++) {
@@ -1250,12 +1250,13 @@ static void t_pool_memo(void) {
     for (int i = 0; i < NP; i++) pm_del(i);
     for (int i = 0; i < NP; i++) CHECK(pm_check(B + 0x8000 + (uint64_t)i * 0x200 + 0x10, 8) && rp_pool_find(B + 0x8000 + (uint64_t)i * 0x200 + 0x10, 8, NULL, NULL) == 0);
     pm_add(0, 0x0000, 0x1000); pm_add(1, 0x2000, 0x1000); pm_add(2, 0x4000, 0x2000);
-    // ① 命中：第一次走锁内二分并记下，同池另一处再问就命中备忘（两个入口各一次）
-    CHECK(pm_check(B + 0x10, 0x20));
+    // ① 第一次查 P0 的零长度尾端，预热 16 格备忘；换到 P1 后，回查 P0 的另一页，走原有备忘。
+    CHECK(pm_check(B + 0x1000, 0));
+    CHECK(pm_check(B + 0x2100, 0x40));
     uint64_t h0 = pm_hits();
     CHECK(pm_check(B + 0x800, 0x100));
     CHECK(pm_hits() == h0 + 2);
-    CHECK(pm_check(B + 0x2100, 0x40));                       // 另一个池：第一问走锁内二分并记下
+    CHECK(pm_check(B + 0x2100, 0x40));                       // 两池之间切换后仍能沿用旧记录
     uint64_t h1 = pm_hits(); CHECK(pm_check(B + 0x2200, 0x40) && pm_hits() == h1 + 2);
     // ② 装得下才算：越过池尾、池间空隙、恰好到池尾
     CHECK(pm_check(B + 0xf80, 0x100));                       // 越过 P0 尾：没有
