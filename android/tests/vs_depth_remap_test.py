@@ -16,6 +16,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / 'android/tests/vk/shaders/libpack_vsdepth_remap.vert.spvasm'
+GLSL_IMPORT = struct.unpack('<4I', b'GLSL.std.450\0'.ljust(16, b'\0'))
 
 
 def instructions(words):
@@ -36,6 +37,11 @@ def check_delta(original, changed, reduced):
     before, after = words(original), words(changed)
     assert before[:3] == after[:3] and before[4] == after[4]
     assert before[3] < after[3] <= 0x3fffff
+    original_ops = list(instructions(before))
+    existing_glsl = [a[0] for op, a in original_ops if op == 11 and a[1:] == GLSL_IMPORT]
+    assert len(existing_glsl) <= 1
+    added_import = not existing_glsl
+    glsl = before[3] if added_import else existing_glsl[0]
     patch = iter(instructions(after))
     current = next(patch, None)
     entry = function = exits = 0
@@ -43,8 +49,11 @@ def check_delta(original, changed, reduced):
     literals = {}
     decorations = []
     arithmetic = []
-    for old in instructions(before):
+    for old in original_ops:
         op, operands = old
+        if op == 14 and added_import:
+            assert current == (11, (glsl, *GLSL_IMPORT)), 'expected one new GLSL import before OpMemoryModel'
+            current = next(patch, None)
         if op == 15:
             entry = operands[1]
         if op == 54:
@@ -74,7 +83,7 @@ def check_delta(original, changed, reduced):
                 assert literals[zp[4]] == 2 and literals[wp[4]] == 3
                 assert z[2] == zp[1] and w[2] == wp[1]
                 assert mul[2] == w[1] and literals[mul[3]] == 0x3f000000
-                assert fma[3:] == (50, z[1], mul[3], mul[1]) and store == (zp[1], fma[1])
+                assert fma[2:] == (glsl, 50, z[1], mul[3], mul[1]) and store == (zp[1], fma[1])
                 arithmetic.extend((mul[1], fma[1]))
                 current = next(patch, None)
                 exits += 1
@@ -83,7 +92,7 @@ def check_delta(original, changed, reduced):
         current = next(patch, None)
     assert current is None and 0 < exits <= 64, 'missing entry return patch'
     assert decorations == ([] if reduced else arithmetic), 'precision decorations differ'
-    return exits
+    return exits, added_import
 
 
 def make_remapper(temp):
@@ -128,19 +137,55 @@ def fixture_check(remap, temp):
     binary = temp / 'fixture.spv'
     subprocess.run(['spirv-as', '--target-env', 'vulkan1.1', FIXTURE, '-o', binary], check=True)
     raw = binary.read_bytes()
-    validate(raw)
-    no_glsl = temp / 'no-glsl.spv'
-    source = temp / 'no-glsl.spvasm'
-    source.write_text('\n'.join(line for line in FIXTURE.read_text().splitlines()
-                                if 'OpExtInstImport' not in line))
-    subprocess.run(['spirv-as', '--target-env', 'vulkan1.1', source, '-o', no_glsl], check=True)
-    assert remap(no_glsl.read_bytes()) == ('vsdepth_no_glsl_import', None)
+    original_text = FIXTURE.read_text()
+    no_glsl_text = '\n'.join(line for line in original_text.splitlines() if 'OpExtInstImport' not in line)
+    memory_model = next(line for line in no_glsl_text.splitlines() if 'OpMemoryModel' in line)
+    other_import = ('               OpExtension "SPV_KHR_non_semantic_info"\n'
+                    '      %debug = OpExtInstImport "NonSemantic.Shader.DebugInfo.100"')
+
+    def assemble(name, text):
+        source = temp / f'{name}.spvasm'
+        target = temp / f'{name}.spv'
+        source.write_text(text)
+        subprocess.run(['spirv-as', '--target-env', 'vulkan1.1', source, '-o', target], check=True)
+        return target.read_bytes()
+
+    fixtures = (
+        ('no-glsl', assemble('no-glsl', no_glsl_text), True),
+        ('existing-glsl', raw, False),
+        ('other-import', assemble('other-import', no_glsl_text.replace(memory_model, other_import + '\n' + memory_model)), True),
+    )
+    for name, blob, added_import in fixtures:
+        validate(blob)
+        for reduced in (False, True):
+            reason, patched = remap(blob, reduced)
+            assert reason is None, f'{name} reduced={reduced}: expected remap, got {reason}'
+            assert check_delta(blob, patched, reduced) == (2, added_import)
+            validate(patched)
+
+    entry = next(line for line in no_glsl_text.splitlines() if 'OpEntryPoint' in line)
+    rejected = (
+        ('duplicate-glsl', original_text.replace(memory_model,
+         '       %duplicate = OpExtInstImport "GLSL.std.450"\n' + memory_model), 'vsdepth_glsl_import'),
+        ('missing-memory-model', no_glsl_text.replace(memory_model, ''), 'vsdepth_memory_model'),
+        ('duplicate-memory-model', no_glsl_text.replace(memory_model, memory_model + '\n' + memory_model), 'vsdepth_memory_model'),
+        ('late-memory-model', no_glsl_text.replace(memory_model, '').replace(entry, entry + '\n' + memory_model), 'vsdepth_memory_model'),
+        ('early-memory-model', no_glsl_text.replace(memory_model, memory_model + '\n' + other_import), 'vsdepth_memory_model'),
+    )
+    for name, text, reason in rejected:
+        blob = assemble(name, text)
+        for reduced in (False, True):
+            assert remap(blob, reduced) == (reason, None), name
+
+    # Two six-ID epilogues, four declarations, and one import.
+    limited = list(words(fixtures[0][1]))
     for reduced in (False, True):
-        reason, patched = remap(raw, reduced)
-        assert reason is None, f'two entry returns: expected remap, got {reason}'
-        assert check_delta(raw, patched, reduced) == 2
-        validate(patched)
-    print('synthetic VS: both entry exits patched, helper untouched, both precision modes valid', flush=True)
+        limited[3] = 0x3fffff - 17
+        reason, patched = remap(struct.pack(f'<{len(limited)}I', *limited), reduced)
+        assert reason is None and words(patched)[3] == 0x3fffff
+        limited[3] += 1
+        assert remap(struct.pack(f'<{len(limited)}I', *limited), reduced) == ('vsdepth_id_limit', None)
+    print('PASS synthetic VS: 6 Vulkan 1.1 rewrites, 2 bound-edge rewrites and 12 refusals', flush=True)
 
 
 def original_epilogue(blob):
@@ -150,8 +195,7 @@ def original_epilogue(blob):
     output_ptrs = {a[0] for op, a in module if op == 32 and a[1] == 3 and a[2] in blocks}
     output_vars = {a[1] for op, a in module if op == 59 and a[0] in output_ptrs}
     constants = {a[1]: a[2] for op, a in module if op == 43 and len(a) == 3}
-    glsl = {a[0] for op, a in module if op == 11 and b'GLSL.std.450\0' in struct.pack(
-        f'<{len(a) - 1}I', *a[1:])}
+    glsl = {a[0] for op, a in module if op == 11 and a[1:] == GLSL_IMPORT}
     fmas = {a[1] for op, a in module if op == 12 and len(a) == 7 and a[2] in glsl
             and a[3] == 50 and constants.get(a[5]) == 0x3f000000}
     z_ptrs = {a[1] for op, a in module if op in (65, 66) and len(a) == 5 and a[2] in output_vars
@@ -187,15 +231,13 @@ def corpus_check(remap, label, directory, expected, workers, reduced):
             if sampled:
                 assert not original_epilogue(original), f'{label} module {i}: original has remap idiom'
             reason, patched = remap(original, reduced)
-            if reason:
-                assert reason == 'vsdepth_no_glsl_import', f'{label} module {i}: {reason}'
-                return reason, sampled, 0
+            assert reason is None, f'{label} module {i}: {reason}'
             try:
-                exits = check_delta(original, patched, reduced)
+                exits, added_import = check_delta(original, patched, reduced)
                 validate(patched)
             except (AssertionError, subprocess.CalledProcessError) as exc:
                 raise AssertionError(f'{label} module {i}: {exc}') from exc
-            return 'valid', sampled, exits
+            return 'inserted_glsl' if added_import else 'existing_glsl', sampled, exits
 
         counts = collections.Counter()
         sampled = exits = 0

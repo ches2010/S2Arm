@@ -16,22 +16,27 @@ enum {
     VSDEPTH_MAX_EXITS = 64,
     VSDEPTH_MAX_BOUND = 0x3fffff,
     VSDEPTH_EXIT_WORDS = 36,
-    VSDEPTH_EXIT_IDS = 6
+    VSDEPTH_EXIT_IDS = 6,
+    VSDEPTH_GLSL_IMPORT_WORDS = 6
 };
 
 struct vsdepth_layout {
-    size_t types_at, functions_at, iface_at, iface_end;
+    size_t mem_model_at, types_at, functions_at, iface_at, iface_end;
     size_t exits[VSDEPTH_MAX_EXITS];
     uint32_t count, entry, glsl, f32, vec4, int32, position_block;
 };
 
 static const char *vsdepth_layout_read(const uint32_t *w, size_t n, struct vsdepth_layout *layout) {
     uint32_t function = 0;
-    int entry_body = 0;
+    int entry_body = 0, late_preamble = 0;
+    size_t preamble_end = 5;
     for (size_t i = 5; i < n;) {
         const uint32_t *p = w + i;
         const unsigned wc = p[0] >> 16, op = p[0] & 0xffffu;
         if (!wc || wc > n - i) return "vsdepth_instruction_size";
+        const int preamble = op == SpvOpCapability || op == SpvOpExtension || op == SpvOpExtInstImport;
+        if (i == preamble_end && (preamble || op == SpvOpNop)) preamble_end = i + wc;
+        else if (preamble) late_preamble = 1;
         if (!layout->types_at && op >= SpvOpTypeVoid && op <= SpvOpTypeForwardPointer)
             layout->types_at = i;
         switch (op) {
@@ -46,8 +51,12 @@ static const char *vsdepth_layout_read(const uint32_t *w, size_t n, struct vsdep
             layout->iface_end = i + wc;
             break;
         }
+        case SpvOpMemoryModel:
+            if (layout->mem_model_at || wc != 3) return "vsdepth_memory_model";
+            layout->mem_model_at = i;
+            break;
         case SpvOpExtInstImport:
-            if (wc == 6 && !memcmp(p + 2, "GLSL.std.450", sizeof "GLSL.std.450")) {
+            if (wc == VSDEPTH_GLSL_IMPORT_WORDS && !memcmp(p + 2, "GLSL.std.450", sizeof "GLSL.std.450")) {
                 if (layout->glsl || !p[1] || p[1] >= w[3]) return "vsdepth_glsl_import";
                 layout->glsl = p[1];
             }
@@ -116,7 +125,8 @@ static const char *vsdepth_layout_read(const uint32_t *w, size_t n, struct vsdep
     if (function || !entry_body || !layout->types_at || layout->types_at >= layout->functions_at)
         return "vsdepth_entry";
     if (!layout->count) return "vsdepth_no_return";
-    if (!layout->glsl) return "vsdepth_no_glsl_import";
+    if (layout->mem_model_at != preamble_end || layout->mem_model_at >= layout->types_at || late_preamble)
+        return "vsdepth_memory_model";
     if (!layout->position_block || !layout->f32 || layout->f32 >= w[3] ||
         !layout->vec4 || layout->vec4 >= w[3] || layout->int32 >= w[3])
         return "vsdepth_position";
@@ -181,6 +191,8 @@ static const char *s2a_spirv_vs_depth(const uint32_t *w, size_t bytes, int reduc
     uint32_t declarations[24];
     size_t nd = 0;
     uint32_t next = w[3];
+    const size_t import_words = layout.glsl ? 0 : VSDEPTH_GLSL_IMPORT_WORDS;
+    if (import_words) layout.glsl = next++;
     uint32_t int32 = layout.int32;
     if (!args.ptr_f32) {
         args.ptr_f32 = next++;
@@ -213,13 +225,24 @@ static const char *s2a_spirv_vs_depth(const uint32_t *w, size_t bytes, int reduc
     const uint32_t bound = next + VSDEPTH_EXIT_IDS * layout.count;
     if (bound > VSDEPTH_MAX_BOUND) return "vsdepth_id_limit";
     const size_t na = reduced_precision ? 0 : 6 * layout.count;
-    const size_t total = n + na + nd + VSDEPTH_EXIT_WORDS * layout.count;
+    const size_t total = n + import_words + na + nd + VSDEPTH_EXIT_WORDS * layout.count;
     uint32_t *patched = malloc(total * sizeof *patched);
     if (!patched) return "vsdepth_nomem";
 
-    memcpy(patched, w, layout.types_at * sizeof *w);
+    const size_t prefix_words = import_words ? layout.mem_model_at : layout.types_at;
+    memcpy(patched, w, prefix_words * sizeof *w);
     patched[3] = bound;
-    size_t dst = layout.types_at;
+    size_t dst = prefix_words;
+    if (import_words) {
+        // SPIR-V module layout puts extended instruction imports before OpMemoryModel.
+        uint32_t ext[VSDEPTH_GLSL_IMPORT_WORDS] = {VSDEPTH_OP(SpvOpExtInstImport, VSDEPTH_GLSL_IMPORT_WORDS), layout.glsl};
+        memcpy(ext + 2, "GLSL.std.450", sizeof "GLSL.std.450");
+        memcpy(patched + dst, ext, sizeof ext);
+        dst += import_words;
+        const size_t pre_types = layout.types_at - prefix_words;
+        memcpy(patched + dst, w + prefix_words, pre_types * sizeof *w);
+        dst += pre_types;
+    }
     if (na) {
         for (uint32_t i = 0; i < layout.count; i++) {
             uint32_t half_w = next + VSDEPTH_EXIT_IDS * i + 4;
