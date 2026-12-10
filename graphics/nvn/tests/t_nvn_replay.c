@@ -1691,6 +1691,154 @@ static void t_alias_take_over_batch(void) {
     nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
 }
 
+// 池地址是别名身份的一部分。大量别的池有相同偏移和描述，
+// 接管仍只应检查目标池，且别的池写过也不能盖掉目标池的活贴图。
+#ifdef S2A_TEST_ALIAS_POOL
+extern uint64_t g_alias_overwrite_scan_slots, g_alias_drop_scan_slots;
+extern uint32_t rp_test_alias_pool_count(void);
+#endif
+static void t_alias_pool_index(void) {
+    enum { POOLS = 128, ALIASES = 4, TARGET = 41, FOREIGN = POOLS - 1 };
+    pool_t pools[POOLS];
+    nvn_gpu_tex original[POOLS];
+    res_fresh();
+    const int c0 = g_tex_creates, r0 = g_tex_releases;
+
+    nvn_be_sub_begin();
+    for (int p = 0; p < POOLS; p++) {
+        const size_t pool_bytes = sizeof g_tmem / POOLS;
+        pools[p] = (pool_t){.mem = g_tmem + p * pool_bytes, .size = pool_bytes,
+                           .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        for (int a = 0; a < ALIASES; a++) {
+            tex_t t = mk_tex(30000 + p * ALIASES + a, a * 4096, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+            t.pool = &pools[p];
+            t.mem = pools[p].mem + t.off;
+            nvn_gpu_tex storage = rp_tex_resolve(&t, NULL);
+            CHECK(storage != NULL);
+            if (!a) {
+                original[p] = storage;
+                if (p) CHECK(storage != original[p - 1]);
+            }
+            if (a || (p != TARGET && p != FOREIGN)) nvn_be_tex_release(&t);
+        }
+    }
+    CHECK(rp_res_tex_built() == POOLS * ALIASES);
+#ifdef S2A_TEST_ALIAS_POOL
+    CHECK(rp_test_alias_pool_count() == POOLS);
+#endif
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+    subs_pass(20);
+
+    tex_t old = mk_tex(30000 + TARGET * ALIASES, 0, NVN_FORMAT_RGBA8, 16, 16, 1, 0);
+    old.pool = &pools[TARGET];
+    old.mem = pools[TARGET].mem;
+    tex_t foreign = old;
+    foreign.pool = &pools[FOREIGN];
+    foreign.mem = pools[FOREIGN].mem;
+    foreign.serial = 30000 + FOREIGN * ALIASES;
+    tex_t writer = old;
+    writer.serial = 40000;
+    writer.d.width = 12;
+    nvn_tex_layout(&writer.d, &writer.L);
+
+    nvn_be_sub_begin();
+    rp_tex_mark_gpu_written(&foreign);
+    uint64_t scans = g_alias_scan_slots;
+#ifdef S2A_TEST_ALIAS_POOL
+    uint64_t overwrites = g_alias_overwrite_scan_slots;
+#endif
+    nvn_gpu_tex new_storage = rp_tex_resolve(&writer, NULL);
+    const uint64_t foreign_scans = g_alias_scan_slots - scans;
+#ifdef S2A_TEST_ALIAS_POOL
+    const uint64_t foreign_overwrites = g_alias_overwrite_scan_slots - overwrites;
+#endif
+    CHECK(new_storage != NULL && new_storage != original[TARGET]);
+    CHECK(rp_tex_backend_by_serial(old.serial) == original[TARGET]);
+    CHECK(rp_tex_backend_by_serial(foreign.serial) == original[FOREIGN]);
+    CHECK(rp_res_tex_built() == POOLS * ALIASES + 1);
+    rp_tex_mark_gpu_written(&writer);
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+    subs_pass(20);
+
+    nvn_be_sub_begin();
+    rp_tex_mark_gpu_written(&writer);
+    tex_t takeover = old;
+    takeover.serial = 40001;
+    takeover.d.width = 8;
+    nvn_tex_layout(&takeover.d, &takeover.L);
+    scans = g_alias_scan_slots;
+#ifdef S2A_TEST_ALIAS_POOL
+    overwrites = g_alias_overwrite_scan_slots;
+#endif
+    CHECK(rp_tex_resolve(&takeover, NULL) != NULL);
+    const uint64_t takeover_scans = g_alias_scan_slots - scans;
+#ifdef S2A_TEST_ALIAS_POOL
+    const uint64_t takeover_overwrites = g_alias_overwrite_scan_slots - overwrites;
+    CHECK(rp_test_alias_pool_count() == POOLS);
+#endif
+    CHECK(rp_tex_backend_by_serial(old.serial) == NULL);
+    CHECK(rp_tex_backend_by_serial(writer.serial) == new_storage);
+    CHECK(rp_res_tex_built() == POOLS * ALIASES + 1);
+
+    tex_t exact = foreign;
+    exact.serial = 40002;
+    exact.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+    CHECK(rp_tex_resolve(&exact, NULL) == original[FOREIGN]);
+    nvn_be_tex_release(&exact);
+    nvn_be_tex_release(&takeover);
+#ifdef S2A_TEST_ALIAS_POOL
+    const uint64_t drops = g_alias_drop_scan_slots;
+#endif
+    nvn_be_alias_drop_pool(&pools[TARGET]);
+#ifdef S2A_TEST_ALIAS_POOL
+    const uint64_t drop_scans = g_alias_drop_scan_slots - drops;
+    CHECK(rp_test_alias_pool_count() == POOLS - 1);
+#endif
+    CHECK(rp_tex_backend_by_serial(writer.serial) == new_storage);
+    CHECK(rp_tex_backend_by_serial(foreign.serial) == original[FOREIGN]);
+    CHECK(rp_res_tex_built() == (POOLS - 1) * ALIASES + 1);
+
+    // 在相同池地址、相同描述重建。被留住的旧序号只能通过序号表访问。
+    tex_t reused = writer;
+    reused.serial = 40003;
+    nvn_gpu_tex reused_storage = rp_tex_resolve(&reused, NULL);
+    CHECK(reused_storage != NULL && reused_storage != new_storage);
+#ifdef S2A_TEST_ALIAS_POOL
+    CHECK(rp_test_alias_pool_count() == POOLS);
+#endif
+    nvn_be_tex_release(&writer);
+    nvn_be_tex_release(&reused);
+    nvn_be_alias_drop_pool(&pools[TARGET]);
+    CHECK(rp_res_tex_built() == (POOLS - 1) * ALIASES);
+#ifdef S2A_TEST_ALIAS_POOL
+    CHECK(rp_test_alias_pool_count() == POOLS - 1);
+#endif
+    nvn_be_tex_release(&foreign);
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+
+    rp_res_reset();
+    CHECK(rp_res_tex_built() == 0 && rp_res_tex_serials() == 0);
+    CHECK(g_tex_creates - c0 == POOLS * ALIASES + 3);
+    CHECK(g_tex_releases - r0 == g_tex_creates - c0);
+    printf("alias pool: pools=%d aliases=%d foreign-scan=%llu takeover-scan=%llu creates=%d releases=%d\n",
+           POOLS, POOLS * ALIASES, (unsigned long long)foreign_scans, (unsigned long long)takeover_scans,
+           g_tex_creates - c0, g_tex_releases - r0);
+    CHECK(foreign_scans <= ALIASES);
+    CHECK(takeover_scans <= ALIASES + 2);
+#ifdef S2A_TEST_ALIAS_POOL
+    printf("alias pool scan: foreign-overlap=%llu local-overlap=%llu drop=%llu pools-after-reset=%u\n",
+           (unsigned long long)foreign_overwrites, (unsigned long long)takeover_overwrites,
+           (unsigned long long)drop_scans, rp_test_alias_pool_count());
+    CHECK(foreign_overwrites == ALIASES);
+    CHECK(takeover_overwrites > 0 && takeover_overwrites <= ALIASES + 1);
+    CHECK(drop_scans == ALIASES + 1);
+    CHECK(rp_test_alias_pool_count() == 0);
+#endif
+}
+
 // 视图表按存储认视图（rp_res.c g_vf）：游戏每帧把瞬态渲染目标 Finalize 再按同描述重建——新序号、同一份存储（共用表）。视图只由（存储，视图记录）决定，
 // 所以新序号取到的必须是上一个序号建的那个视图，一个都不重建（后端按视图记的帧缓冲也就跟着沿用）；换视图记录 / 换存储才是新项；存储放掉，名下的视图一并放。
 // 期望值都由用例自己建的输入直接得出：创建 / 放掉次数来自替身计数，视图身份来自替身给的 rid。
@@ -12228,6 +12376,11 @@ static void t_frec_img_diff(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--alias-pool-index")) {
+        t_alias_pool_index();
+        printf("alias pool index: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
     if (argc == 2 && (!strcmp(argv[1], "--split-idle") || !strcmp(argv[1], "--split-draws"))) {
         const int idle = !strcmp(argv[1], "--split-idle");
         t_split_limits(idle);
@@ -12342,6 +12495,7 @@ int main(int argc, char **argv) {
     t_treg_changed_during_resolve();
     t_alias_take_over();
     t_alias_take_over_batch();
+    t_alias_pool_index();
     t_read_texels_guest();
     t_read_texels_gpu_owned();
     t_read_texels_gpu();
