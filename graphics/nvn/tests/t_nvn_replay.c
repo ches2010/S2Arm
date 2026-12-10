@@ -3,6 +3,7 @@
 #include "nvn_obj.h"
 #include "nvn2_cmd.h"
 #include "nvn_backend.h"
+#include "rp_access.h"
 #include "nvn_fmt_info.h"
 #include "nvn_mtl.h"
 #include "../replay/rp_state.h"
@@ -390,7 +391,9 @@ void nvn_gpu_copy_buf_tex(nvn_gpu_cmd c, nvn_gpu_buf src, uint64_t off, uint64_t
     (void)c; (void)src; (void)off; tb_note(1, dst, level, layer, r, row_bytes, image_bytes); }
 // 同存储不同视图共用代号；释放后再建不能因指针复用而沿用代号。
 static uint64_t g_access_id;
+static unsigned g_buf_span_calls, g_view_span_calls;
 int nvn_gpu_buf_access_span(nvn_gpu_buf b, uint64_t off, uint64_t bytes, nvn_gpu_access_span *out) {
+    g_buf_span_calls++;
     if (!out) return 0;
     memset(out, 0, sizeof *out);
     if (!b || !bytes || off > b->bytes || bytes > b->bytes - off) return 0;
@@ -398,6 +401,7 @@ int nvn_gpu_buf_access_span(nvn_gpu_buf b, uint64_t off, uint64_t bytes, nvn_gpu
     out->storage = b->access_id; out->off = off; out->bytes = bytes; return 1;
 }
 int nvn_gpu_view_access_span(nvn_gpu_view v, nvn_gpu_access_span *out) {
+    g_view_span_calls++;
     if (!out) return 0;
     memset(out, 0, sizeof *out);
     if (!v) return 0;
@@ -9074,6 +9078,109 @@ static void t_graphics_image(void) {
     memset(rp_S.img[1], 0, sizeof rp_S.img[1]); memset(rp_S.tex[1], 0, sizeof rp_S.tex[1]);
 }
 
+static void t_compute_access_bloom(void) {
+    struct rp_compute_access access = {0};
+    const nvn_gpu_access_span buf = {.storage = 1, .off = 16, .bytes = 16};
+    const nvn_gpu_access_span img = {.storage = 1, .aspects = 1, .levels = 1, .layers = 1};
+    CHECK(rp_access_reserve(&access, 2));
+    if (!access.span) return;
+    rp_access_write(&access, &buf);
+    CHECK(access.buf_bloom != 0 && access.img_bloom == 0);
+    rp_access_write(&access, &img);
+    CHECK(rp_access_read(&access, &img));   // 同 storage 的图像位独立设置
+    CHECK(rp_access_read(&access, &buf));
+
+    nvn_gpu_access_span read = buf;
+    read.storage = 988;   // 两位与 1 碰撞
+    CHECK(rp_access_bloom_bits(read.storage) == rp_access_bloom_bits(buf.storage));
+    CHECK(!rp_access_read(&access, &read));   // 位命中，storage 不等
+    read = buf;
+    read.off = 32;
+    CHECK(!rp_access_read(&access, &read));   // 位、storage 都命中，范围首尾相接
+    read = img;
+    read.layer = 1;
+    CHECK(!rp_access_read(&access, &read));   // 位、storage 都命中，层不重叠
+
+    // 白盒探针：给过滤器另一份摘要，故意保留被排除的区间。
+    // 若读路径仍进入扫描，数组里的同一项会返回命中。
+    struct rp_compute_access filtered = access;
+    filtered.buf_bloom = rp_access_bloom_bits(2);
+    CHECK((filtered.buf_bloom & rp_access_bloom_bits(buf.storage)) != rp_access_bloom_bits(buf.storage));
+    CHECK(!rp_access_read(&filtered, &buf));
+
+    rp_access_clear(&access);
+    CHECK(access.n == 0 && access.buf_bloom == 0 && access.img_bloom == 0 && access.cap >= 2);
+    CHECK(!rp_access_read(&access, &buf) && !rp_access_read(&access, &img));
+    rp_access_reset(&access);
+}
+
+// 两种挂起写都实际派发。另一个类别的读无需查 span，同类别的别名仍要发布。
+static void t_compute_access_classes(int image_write) {
+    pass_fresh();
+    g_arena_used = 0;
+    const uint64_t base = (uint64_t)(uintptr_t)g_pmem;
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    tex_t image = mk_tex(669, 4 * PG, NVN_FORMAT_RGBA8, 8, 8, 1, NVN_TEXTURE_FLAGS_IMAGE);
+    const samp_par sampler = {0};
+    nvn_be_reg_tex(3, &image, NULL);
+    nvn_be_reg_samp(0, &sampler);
+    nvn_be_set_tex_pool_n(8);
+    rp_S.img[5][0] = 3;
+    rp_S.tex[1][0] = 3;
+    rp_S.ssbo[5][0] = rp_S.ssbo[1][0] = (p_bind_buf){.addr = base + PG, .size = 64};
+
+    const nvn_gpu_layout_ent ssbo = {.cls = NVN_GPU_RES_SSBO, .src_kind = NVN_RB_SBUFP,
+                                    .src_reg2 = UINT16_MAX, .count = 1};
+    const nvn_gpu_layout_ent img = {.cls = NVN_GPU_RES_IMAGE, .src_kind = NVN_RB_IMG,
+                                   .src_reg2 = UINT16_MAX, .count = 1};
+    const nvn_gpu_layout_ent sampled = {.cls = NVN_GPU_RES_TEX_SAMP, .src_kind = NVN_RB_TEX,
+                                       .src_reg2 = UINT16_MAX, .count = 1, .access = NVN_GPU_ACC_R};
+    memset(&g_cprog, 0, sizeof g_cprog);
+    g_cprog.is_compute = 1;
+    g_cprog.sh[0] = &g_fsh[0];
+    g_cprog.nent[0] = 1;
+    g_cprog.ent[0][0] = image_write ? img : ssbo;
+    g_cprog.ent[0][0].access = NVN_GPU_ACC_W;
+    g_cprog.dtt[0][0] = image_write ? NVN_TEXTURE_TARGET_2D + 1 : 0;
+
+    stream producer = {0};
+    p_dispatch *dp = put(&producer, OP_DISPATCH, sizeof *dp);
+    dp->x = dp->y = dp->z = 1;
+    end(&producer);
+    const int dispatches = g_ndisp, draws = g_gdraws, barriers = g_compute_read_barriers;
+    submit1(&producer);
+    fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_ndisp == dispatches + 1);
+
+    stream draw = {0};
+    q_env(&draw);
+    g_fprog.nent[1] = 1;
+    g_fprog.ent[1][0] = image_write ? ssbo : sampled;
+    g_fprog.ent[1][0].access = NVN_GPU_ACC_R;
+    g_fprog.dtt[1][0] = image_write ? 0 : NVN_TEXTURE_TARGET_2D + 1;
+    q_draw(&draw);
+    end(&draw);
+    g_buf_span_calls = g_view_span_calls = 0;
+    submit1(&draw);
+    fake_complete(NVN_GPU_DONE_OK);
+    printf("compute access cross-class: image_write=%d buf_calls=%u view_calls=%u barriers=%d\n",
+           image_write, g_buf_span_calls, g_view_span_calls, g_compute_read_barriers - barriers);
+    if (image_write) CHECK(g_buf_span_calls == 0);
+    else CHECK(g_view_span_calls == 0);
+    CHECK(g_gdraws == draws + 1 && g_compute_read_barriers == barriers);
+
+    g_fprog.ent[1][0] = image_write ? sampled : ssbo;
+    g_fprog.ent[1][0].access = NVN_GPU_ACC_R;
+    g_fprog.dtt[1][0] = image_write ? NVN_TEXTURE_TARGET_2D + 1 : 0;
+    rp_dirty_all();   // 同一替身程序换绑定，强制重新发绑定。
+    submit1(&draw);
+    fake_complete(NVN_GPU_DONE_OK);
+    CHECK(g_gdraws == draws + 2 && g_compute_read_barriers == barriers + 1);
+    CHECK(nvn_unimpl_count("draw", "graphics_read_span_unresolved") == 0);
+    nvn_be_pool_del(g_pmem);
+    pass_fresh();
+}
+
 static void t_compute_query_sampler(void) {
     pass_fresh(); res_fresh(); g_arena_used = 0;
     tex_t image = mk_tex(665, 0, NVN_FORMAT_RGBA8, 8, 8, 1, NVN_TEXTURE_FLAGS_IMAGE);
@@ -12244,6 +12351,13 @@ int main(int argc, char **argv) {
         return g_fail != 0;
     }
 #endif
+    if (argc == 2 && !strcmp(argv[1], "--compute-access-bloom")) {
+        t_compute_access_bloom();
+        t_compute_access_classes(0);
+        t_compute_access_classes(1);
+        printf("compute access: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--bindless-inc")) {
         t_pool_table_inc();
         printf("bindless incremental: %d checks, %d failures\n", g_checks, g_fail);
@@ -12463,6 +12577,9 @@ int main(int argc, char **argv) {
     t_view_ways();
     t_graphics_image();
     t_compute_tex_from_image();
+    t_compute_access_bloom();
+    t_compute_access_classes(0);
+    t_compute_access_classes(1);
     t_drv2_table();
     t_compute_query_sampler();
     t_compute_pool();

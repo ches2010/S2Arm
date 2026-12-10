@@ -1649,28 +1649,32 @@ static int compute_access_on(void) {
 }
 static int compute_read_buf(nvn_gpu_buf b, uint64_t off, uint64_t bytes) {
     nvn_gpu_access_span span;
-    if (!b || !bytes) return 0;
+    if (!g_compute_access.buf_bloom || !b || !bytes) return 0;
     if (!nvn_gpu_buf_access_span(b, off, bytes, &span)) return -1;
     return rp_access_read(&g_compute_access, &span);
 }
-static int compute_read_view(nvn_gpu_view v) {
+static int compute_read_view_span(nvn_gpu_view v) {
     nvn_gpu_access_span span;
-    if (!v) return 0;   // 缺资源交给原来的绑定校验具名拒绝
     if (!nvn_gpu_view_access_span(v, &span)) return -1;
     return rp_access_read(&g_compute_access, &span);
+}
+static int compute_read_view(nvn_gpu_view v) {
+    if (!v) return 0;   // 缺资源交给原来的绑定校验具名拒绝
+    const uint64_t img = g_compute_access.img_bloom, buf = g_compute_access.buf_bloom;
+    // 纹素缓冲视图没有图像，和 SSBO 共用缓冲区间；只有单类写时才需要区分。
+    if ((!img || !buf) && !(nvn_gpu_view_texture(v) ? img : buf)) return 0;
+    return compute_read_view_span(v);
 }
 // 弱链接[replay]：nvn_gpu_pool_access_view
 static int compute_read_pool(nvn_gpu_pool_table table) {
     // Sampled image tables cannot alias a buffer-only write. Avoid walking the table in that case.
-    size_t w = 0;
-    while (w < g_compute_access.n && !g_compute_access.span[w].aspects) w++;
-    if (w == g_compute_access.n) return 0;
+    if (!g_compute_access.img_bloom) return 0;
     if (!table) return -1;
     // Older backends without view enumeration must publish pending image writes before a pool read.
     if (!nvn_gpu_pool_access_view) return 1;
     nvn_gpu_view v;
     for (uint32_t i = 0; (v = nvn_gpu_pool_access_view(table, i)) != NULL; i++) {
-        int hit = compute_read_view(v);
+        int hit = compute_read_view_span(v);
         if (hit) return hit;
     }
     return 0;
@@ -3371,7 +3375,7 @@ afbc_draw_rebind:;
             // 游戏屏障可能只挡片元（后端按 NVN 位收窄）：要顺带发布计算写给顶点阶段，带上着色器失效位让后端照旧全屏障
             if (game_barrier) nvn_gpu_barrier(c, game_barrier | NVN_BARRIER_INVALIDATE_SHADER_BIT);
             else nvn_gpu_compute_to_graphics(c);
-            g_compute_access.n = 0;   // 同一发布覆盖此前全部计算写；重复读不会再加屏障
+            rp_access_clear(&g_compute_access);   // 同一发布覆盖此前全部计算写；重复读不会再加屏障
         }
     }
     if (!xfb_prepare(c, rec)) goto draw_done;
@@ -4215,11 +4219,11 @@ static int vac_dispatch(nvn_gpu_cmd c, const struct rp_prog *gp, const p_draw *d
     for (uint32_t i = 0; i < pg->nent[0]; i++) if (images[i] && (pg->ent[0][i].access & NVN_GPU_ACC_W)) rp_tex_mark_gpu_written(images[i]);
     // 之前的写对计算版可见：游戏待发的屏障（同 rp_dispatch）与还没发布的计算写（g_compute_access）合成一道
     { const uint32_t bar = rp_pass_take_barrier();
-      if (bar || g_compute_access.n) { nvn_gpu_barrier(c, g_compute_access.n ? bar | NVN_BARRIER_INVALIDATE_SHADER_BIT : bar); g_compute_access.n = 0; } }   // 有没发布的计算写：带着色器失效位（后端全屏障，同改前）
+      if (bar || g_compute_access.n) { nvn_gpu_barrier(c, g_compute_access.n ? bar | NVN_BARRIER_INVALIDATE_SHADER_BIT : bar); rp_access_clear(&g_compute_access); } }   // 有没发布的计算写：带着色器失效位（后端全屏障，同改前）
     nvn_gpu_dispatch(c, cp, groups[0], groups[1], groups[2], NULL, 0);
     texel_wb_flush(c);
     nvn_gpu_barrier(c, NVN_BARRIER_INVALIDATE_SHADER_BIT);   // 计算写（客体存储缓冲）→ 这笔绘制与之后的一切读（后端按全屏障发）
-    g_compute_access.n = 0;
+    rp_access_clear(&g_compute_access);
     ok = 1;
 done:
     g_ntwb = 0;
@@ -4482,7 +4486,7 @@ cs_rebind:
     for (uint32_t i = 0; i < pg->nent[0]; i++) if (images[i] && (pg->ent[0][i].access & NVN_GPU_ACC_W)) rp_tex_mark_gpu_written(images[i]);
     // 游戏屏障（#978）：派发在通道外，等不到下一个通道开头，这里取走待发位交给后端；间接参数的那道合在同一次里
     uint32_t bar = rp_pass_take_barrier() | (g_disp_ind ? NVN_BARRIER_ORDER_INDIRECT_DATA_BIT | NVN_BARRIER_INVALIDATE_SHADER_BIT : 0);
-    if (bar) { nvn_gpu_barrier(c, g_compute_access.n ? bar | NVN_BARRIER_INVALIDATE_SHADER_BIT : bar); g_compute_access.n = 0; }   // 同上：清掉计算写记账前要真发布给所有阶段
+    if (bar) { nvn_gpu_barrier(c, g_compute_access.n ? bar | NVN_BARRIER_INVALIDATE_SHADER_BIT : bar); rp_access_clear(&g_compute_access); }   // 同上：清掉计算写记账前要真发布给所有阶段
 #if defined(__OHOS__)
     if (nvk_prog_pairs_drawn) nvk_prog_pairs_drawn(rp_S.cser);
 #endif

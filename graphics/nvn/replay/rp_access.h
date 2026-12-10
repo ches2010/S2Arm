@@ -4,7 +4,13 @@
 #include "nvn_backend.h"
 #include <stdlib.h>
 #include <string.h>
-struct rp_compute_access { nvn_gpu_access_span *span; size_t n, cap; };
+struct rp_compute_access { nvn_gpu_access_span *span; size_t n, cap; uint64_t buf_bloom, img_bloom; };
+
+// 混洗 storage 后在各半区选一位。两位都在才查精确区间，碰撞不能直接判相交。
+static inline uint64_t rp_access_bloom_bits(uint64_t storage) {
+    uint64_t hash = storage * UINT64_C(0x9e3779b97f4a7c15);
+    return (UINT64_C(1) << (hash >> 59)) | (UINT64_C(1) << (32 + ((hash >> 54) & 31)));
+}
 static inline int rp_access_intersects(const nvn_gpu_access_span *a, const nvn_gpu_access_span *b) {
     if (!a->storage || a->storage != b->storage || !!a->aspects != !!b->aspects) return 0;
     if (!a->aspects) return a->off < b->off + b->bytes && b->off < a->off + a->bytes;
@@ -12,6 +18,10 @@ static inline int rp_access_intersects(const nvn_gpu_access_span *a, const nvn_g
            a->layer < (uint64_t)b->layer + b->layers && b->layer < (uint64_t)a->layer + a->layers;
 }
 static inline int rp_access_read(const struct rp_compute_access *w, const nvn_gpu_access_span *r) {
+    if (!r->storage) return 0;
+    const uint64_t mask = r->aspects ? w->img_bloom : w->buf_bloom;
+    const uint64_t bits = rp_access_bloom_bits(r->storage);
+    if ((mask & bits) != bits) return 0;
     for (size_t i = 0; i < w->n; i++) if (rp_access_intersects(&w->span[i], r)) return 1;
     return 0;
 }
@@ -27,6 +37,11 @@ static inline int rp_access_reserve(struct rp_compute_access *w, size_t add) {
 }
 // 调用前 reserve 成功；重复覆盖不增长，缓冲的相交 / 相邻窗口可合并（不把两个窗口之间的洞当成写过）。
 static inline void rp_access_write(struct rp_compute_access *w, const nvn_gpu_access_span *s) {
+    if (s->storage) {
+        const uint64_t bits = rp_access_bloom_bits(s->storage);
+        if (s->aspects) w->img_bloom |= bits;
+        else w->buf_bloom |= bits;
+    }
     for (size_t i = 0; i < w->n; i++) {
         nvn_gpu_access_span *p = &w->span[i];
         if (p->storage != s->storage || p->aspects != s->aspects) continue;
@@ -38,5 +53,11 @@ static inline void rp_access_write(struct rp_compute_access *w, const nvn_gpu_ac
         if (!memcmp(p, s, sizeof *s)) return;
     }
     w->span[w->n++] = *s;
+}
+// 发布此前的写后清掉区间和摘要，保留下一次可用的容量。
+static inline void rp_access_clear(struct rp_compute_access *w) {
+    w->n = 0;
+    w->buf_bloom = 0;
+    w->img_bloom = 0;
 }
 static inline void rp_access_reset(struct rp_compute_access *w) { free(w->span); memset(w, 0, sizeof *w); }
