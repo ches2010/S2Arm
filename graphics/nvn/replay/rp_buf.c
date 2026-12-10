@@ -971,12 +971,25 @@ static int resolve_log(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t
     if (pages) { rp_perf_add(RP_PERF_BUF_SLOW_N, 1); rp_perf_add(RP_PERF_BUF_PAGES_N, pages); } else rp_perf_add(RP_PERF_BUF_FAST_N, 1);
     return 1;
 }
-static int g_res_tm = -1; static unsigned g_res_tmk;
+static _Atomic int g_res_tm = -1;
+static _Atomic unsigned g_res_tmk;
+static int res_tm_on(void) {
+    // 两条解析路径共用进程级缓存，批量路径在拿 g_bmu 之前也要读。
+    int enabled = atomic_load_explicit(&g_res_tm, memory_order_relaxed);
+    if (enabled >= 0) {
+        // 仅用于抽样重读，允许并发重叠，无需原子加。
+        const unsigned k = atomic_load_explicit(&g_res_tmk, memory_order_relaxed) + 1;
+        atomic_store_explicit(&g_res_tmk, k, memory_order_relaxed);
+        if (k & 255) return enabled;
+    }
+    enabled = nvn_plat_flag("nvk_res_tm", 0) != 0;
+    atomic_store_explicit(&g_res_tm, enabled, memory_order_relaxed);
+    return enabled;
+}
 static uint64_t res_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
 static int resolve_part_locked(uint64_t addr, uint64_t len, const uint8_t *mem, uint64_t size,
                                struct shadow *s, struct mirror *m, int count_resolve) {
-    if (g_res_tm < 0 || !(++g_res_tmk & 255)) g_res_tm = nvn_plat_flag("nvk_res_tm", 0) != 0;
-    const uint64_t q0 = g_res_tm ? res_now() : 0;
+    const uint64_t q0 = res_tm_on() ? res_now() : 0;
     if (count_resolve) rp_perf_add(RP_PERF_RES_N, 1);
     if (!s) s = shadow_get(mem, size);
     if (!s) return 0;
@@ -1079,7 +1092,7 @@ static void resolve_multi_chunk(int n, const uint64_t *guest, const uint64_t *le
     if (&rp_tex_clear_active && rp_tex_clear_active && rp_pass_tex_clear_before_buf)
         for (int i = 0; i < n; i++)
             if (mem[i]) rp_pass_tex_clear_before_buf(NULL, addr[i], len[i]);
-    const uint64_t w0 = (g_res_tm && n) ? res_now() : 0;
+    const uint64_t w0 = res_tm_on() ? res_now() : 0;
     pthread_mutex_lock(&g_bmu);
     if (w0) rp_perf_add(RP_PERF_RES_LW_NS, res_now() - w0);
     for (int i = 0; i < n; i++) {

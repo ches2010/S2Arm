@@ -114,6 +114,16 @@ native-test-nvn_res:
 	@echo '✓ t_nvn_res：贴图内容按纪元只查一次（换段重查 / 写后重传 / WriteTexels 强制作废）/ 连续同参数绘制第二笔整组沿用 / 驱动段暂存按内容命中 / 换管线按布局立脏'
 TEST_TARGETS += native-test-nvn_res
 
+# 脏页日志批量解析的缺省关计时、局内切换与并发冷启动。
+.PHONY: native-test-buf_res_tm
+native-test-buf_res_tm:
+	@mkdir -p $(BUILD)/tests
+	$(CC) $(CFLAGS) -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror -I. -Igraphics/nvn/gfx/nvn -Igraphics/nvn/gfx/nvn/include -Igraphics/nvn/gfx/tex -I$(NVN_REPLAY_DIR) \
+	  -o $(BUILD)/tests/t_buf_res_tm graphics/nvn/tests/t_buf_res_tm.c graphics/nvn/tests/nvn_clear_view_unused.c $(NVN_REPLAY_CORE) $(NVN_REPLAY_WEAK) -pthread -lm
+	timeout 30 $(BUILD)/tests/t_buf_res_tm
+	timeout 30 $(BUILD)/tests/t_buf_res_tm concurrent
+TEST_TARGETS += native-test-buf_res_tm
+
 # native-test-nvn_rscale_vk（同步自 S2Harmony 的 native-test-nvn_rscale；本仓同名目标是 Metal 版 t_nvn_rscale.m，故改名）：内部分辨率（rp_rscale.h / rp_rscale.inc）。开关按进程只读一次，三种模式各跑一遍：
 #   关（逐字节同没有内部分辨率）/ 只报告（不换存储、不发缩放拷贝、候选与会退回各一行）/ 50%（同遍颜色深度一起缩、读回退回带内容、同遍退回全遍原尺寸）。
 .PHONY: native-test-nvn_rscale_vk
