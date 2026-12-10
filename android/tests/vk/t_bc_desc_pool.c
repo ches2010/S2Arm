@@ -36,12 +36,37 @@ static VKAPI_ATTR void VKAPI_CALL track_dispatch(VkCommandBuffer cmd, uint32_t x
     atomic_fetch_add_explicit(&dispatched, 1, memory_order_relaxed);
 }
 
+static PFN_vkCmdCopyBuffer real_copy_buffer;
+static atomic_uint capture_shadow, shadow_calls, shadow_regions, pack_calls;
+static _Atomic uintptr_t pack_begin, pack_end;
+
+static VKAPI_ATTR void VKAPI_CALL track_copy_buffer(VkCommandBuffer cmd, VkBuffer src, VkBuffer dst,
+                                                   uint32_t count, const VkBufferCopy *regions) {
+    if (atomic_load(&capture_shadow)) {
+        atomic_fetch_add(&shadow_calls, 1);
+        atomic_fetch_add(&shadow_regions, count);
+    }
+    real_copy_buffer(cmd, src, dst, count, regions);
+}
+
+void *__real_memcpy(void *dst, const void *src, size_t bytes);
+void *__wrap_memcpy(void *dst, const void *src, size_t bytes) {
+    const uintptr_t first = atomic_load(&pack_begin);
+    if (first && (uintptr_t)src >= first && (uintptr_t)src < atomic_load(&pack_end))
+        atomic_fetch_add(&pack_calls, 1);
+    return __real_memcpy(dst, src, bytes);
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __real_vkGetDeviceProcAddr(VkDevice, const char *);
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice dev, const char *name) {
     PFN_vkVoidFunction proc = __real_vkGetDeviceProcAddr(dev, name);
     if (proc && strcmp(name, "vkCmdDispatch") == 0) {
         real_dispatch = (PFN_vkCmdDispatch)proc;
         return (PFN_vkVoidFunction)track_dispatch;
+    }
+    if (proc && strcmp(name, "vkCmdCopyBuffer") == 0) {
+        real_copy_buffer = (PFN_vkCmdCopyBuffer)proc;
+        return (PFN_vkVoidFunction)track_copy_buffer;
     }
     return proc;
 }
@@ -306,6 +331,64 @@ done:
     return g_fail ? 1 : 0;
 }
 
+static void check_upload_layout(nvn_gpu_tex tex, nvn_gpu_buf rb, const char *tag, NVNcopyRegion region,
+                                unsigned pitch, unsigned want_pack, unsigned want_regions, uint8_t expected[96],
+                                uint64_t signal) {
+    uint8_t source[128];
+    memset(source, 0xee, sizeof source);
+    const unsigned cols = (unsigned)region.width / 4, rows = (unsigned)region.height / 4;
+    const unsigned row = cols * 8;
+    for (unsigned y = 0; y < rows; y++) {
+        for (unsigned x = 0; x < cols; x++)
+            c697_bc4_block(source + y * pitch + x * 8, (uint8_t)(signal * 10 + y * cols + x));
+        memcpy(expected + ((unsigned)region.yoffset / 4 + y) * 24 + (unsigned)region.xoffset / 4 * 8,
+               source + y * pitch, row);
+    }
+    nvn_gpu_cmd cmd = begin_cmd();
+    atomic_store(&shadow_calls, 0);
+    atomic_store(&shadow_regions, 0);
+    atomic_store(&pack_calls, 0);
+    atomic_store(&pack_end, (uintptr_t)(source + sizeof source));
+    atomic_store(&pack_begin, (uintptr_t)source);
+    atomic_store(&capture_shadow, 1);
+    nvn_gpu_tex_upload(cmd, tex, 0, 0, &region, source, pitch, (rows - 1) * pitch + row);
+    const int submitted = submit_wait(cmd, signal);
+    atomic_store(&capture_shadow, 0);
+    atomic_store(&pack_begin, 0);
+    if (!submitted) return;
+    const unsigned calls = atomic_load(&shadow_calls), regions = atomic_load(&shadow_regions);
+    const unsigned copies = atomic_load(&pack_calls);
+
+    cmd = begin_cmd();
+    nvn_gpu_copy_tex_buf(cmd, tex, 0, 0, NULL, rb, 0, 24, 96);
+    if (!submit_wait(cmd, signal + 1)) return;
+    printf("BC upload %s shadow_calls=%u regions=%u pack_calls=%u bytes=96\n", tag, calls, regions, copies);
+    CHECK(calls == 1 && regions == want_regions, "BC shadow region count for %s", tag);
+    CHECK(copies == want_pack, "BC pack copy count for %s", tag);
+    CHECK(!memcmp(buf_cpu(rb), expected, 96), "BC upload byte-exact readback for %s", tag);
+}
+
+static int upload_layout_cases(void) {
+    g_desc.host_device = &g_dev;
+    g_desc.app_label = "bc-upload-layout";
+    if (!open_backend()) return 2;
+    nvn_gpu_tex tex = make_tex(12, 16, NVN_FORMAT_RGTC1_UNORM, NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_CPU_UPLOAD);
+    nvn_gpu_buf rb = make_buf(96, NVN_GPU_MEM_SHARED, NULL);
+    if (!tex || !rb) return 2;
+    uint8_t expected[96] = {0};
+    const NVNcopyRegion full = {0, 0, 0, 12, 16, 1};
+    check_upload_layout(tex, rb, "tight", full, 24, 1, 1, expected, 1);
+    check_upload_layout(tex, rb, "strided", full, 32, 4, 1, expected, 3);
+    check_upload_layout(tex, rb, "partial-full-width", (NVNcopyRegion){0, 4, 0, 12, 8, 1}, 24, 1, 2, expected, 5);
+    check_upload_layout(tex, rb, "partial-narrow", (NVNcopyRegion){4, 4, 0, 8, 8, 1}, 24, 2, 2, expected, 7);
+    nvn_gpu_buf_release(rb, NULL, NULL);
+    nvn_gpu_tex_release(tex);
+    nvn_gpu_err err = {0};
+    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "BC upload layout close: %s", err.why);
+    s2a_vk_device_destroy(&g_dev, 1);
+    return g_fail ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     char why[256] = {0};
     if (s2a_vk_device_create(&g_dev, why, sizeof why) != 0) {
@@ -315,6 +398,7 @@ int main(int argc, char **argv) {
     printf("device: %s (%s) bc_decode_mask=0x%x\n",
            g_dev.properties.deviceName, g_dev.driver_name, g_dev.bc_decode_mask);
     if ((g_dev.bc_decode_mask & (1u << (NVN_FORMAT_RGBA_DXT1 - 0x41))) == 0) return 2;
+    if (argc == 2 && !strcmp(argv[1], "upload-layout")) return upload_layout_cases();
     if (argc == 2) return pool_fault_cases(argv[1]);
     g_desc.host_device = &g_dev;
     g_desc.app_label = "bc-desc-pool";

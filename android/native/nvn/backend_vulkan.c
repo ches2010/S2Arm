@@ -11247,13 +11247,24 @@ static void bc_record_decode(struct nvn_gpu_cmd_s *c, const struct nvn_vk_bcdec_
 static int bc_record_slice(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, VkBuffer sb, uint64_t soff, uint64_t bh, uint64_t packed_row,
                            uint64_t shadow_dst, uint64_t sh_rp, uint32_t level, uint32_t layer, VkOffset3D off, VkExtent3D ext, uint32_t z) {
     char why[192] = {0};
-    VkBufferCopy *rg = calloc((size_t)bh, sizeof *rg);
-    if (!rg) { set_sticky(c, NVN_GPU_E_OOM, "BC 上传：压缩影子拷贝表分配失败"); return 0; }
-    for (uint64_t y = 0; y < bh; y++) rg[y] = (VkBufferCopy){soff + y * packed_row, shadow_dst + y * sh_rp, packed_row};
+    const uint32_t mw = t->w >> level, mh = t->h >> level, md = t->depth >> level;
+    const int whole_mip = !off.x && !off.y && !off.z &&
+        ext.width == (mw ? mw : 1) && ext.height == (mh ? mh : 1) &&
+        (t->target != NVN_TEXTURE_TARGET_3D || ext.depth == (md ? md : 1));
+    VkBufferCopy tight = {soff, shadow_dst, packed_row * bh};
+    VkBufferCopy *rg = &tight;
+    uint32_t count = 1;
+    if (!(whole_mip && packed_row == sh_rp)) {
+        count = (uint32_t)bh;
+        rg = calloc(count, sizeof *rg);
+        if (!rg) { set_sticky(c, NVN_GPU_E_OOM, "BC 上传：压缩影子拷贝表分配失败"); return 0; }
+        for (uint64_t y = 0; y < bh; y++)
+            rg[y] = (VkBufferCopy){soff + y * packed_row, shadow_dst + y * sh_rp, packed_row};
+    }
     full_barrier(c);   // 暂存此前在本段里的写（缓冲 → BC 的源拷贝）对影子拷贝和解码输入可见
-    vkCmdCopyBuffer(c->cb, sb, t->bc_sbuf, (uint32_t)bh, rg);
+    vkCmdCopyBuffer(c->cb, sb, t->bc_sbuf, count, rg);
     c->xfer_dirty = 1;   // 缓冲作目标的传输：下一次计算派发前要补全屏障（见 nvn_gpu_dispatch）
-    free(rg);
+    if (rg != &tight) free(rg);
     if (bc1_astc_image(t)) return bc1_astc_encode(c, t, sb, soff, bh * (packed_row / 8), level, layer, off, ext);
     struct bc_temp *tmp = bc_pool_take(t, ext);   // 复用池命中：整套资源（两张图、显存、视图、描述符）原样再用
     if (!tmp) {
@@ -11308,7 +11319,9 @@ static void bc_upload_impl(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, uin
             return;
         }
         const uint8_t *plane = (const uint8_t *)src + (uint64_t)z * slice_stride;
-        if (!bc_pack_slice(ss.cpu, plane, packed_row, bh, row_bytes, astc && !opaque_checked)) {
+        const int verify_opaque = astc && !opaque_checked;
+        if (!verify_opaque && row_bytes == packed_row) memcpy(ss.cpu, plane, (size_t)bytes);
+        else if (!bc_pack_slice(ss.cpu, plane, packed_row, bh, row_bytes, verify_opaque)) {
             set_sticky(c, NVN_GPU_E_ARG, "BC1 ASTC 紧凑快照出现透明索引，需要先换回 RGBA8");
             return;
         }

@@ -25,6 +25,8 @@ for fn in vkCreateDescriptorPool vkDestroyDescriptorPool vkAllocateDescriptorSet
     wrap+=(-Wl,--wrap="$fn")
 done
 bc_src="$repo/android/native/nvn/nvn_vk_bcdec.c"
+layout_mode=${1:-}
+if [ "$layout_mode" = --upload-layout ]; then wrap+=(-fno-builtin-memcpy -Wl,--wrap=memcpy); fi
 build() {
     cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter \
         -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 -DS2A_BCDEC_HOST_TEST \
@@ -41,6 +43,65 @@ cat > "$out/vk_layer_settings.txt" <<'SETTINGS'
 khronos_validation.syncval_shader_accesses_heuristic = true
 SETTINGS
 export VK_LAYER_SETTINGS_PATH="$out/vk_layer_settings.txt"
+
+if [ "$layout_mode" = --upload-layout ]; then
+    for dq in 0 1; do
+        unset S2A_TEST_NVK_DQ
+        if [ "$dq" = 1 ]; then export S2A_TEST_NVK_DQ=1; fi
+        log="$out/upload-layout-dq$dq.log"
+        rc=0
+        timeout 180 "$out/test" upload-layout > "$log" 2>&1 || rc=$?
+        cat "$log"
+        if [ "$rc" != 0 ] || grep -qE 'Validation (Error|Warning)|VUID-|SYNC-HAZARD-|descriptor pool destroyed with' "$log"; then exit 1; fi
+    done
+    echo "PASS BC upload layouts DQ0/1, VVL+SyncVal=0"
+    python3 - "${src[2]}" "$out" <<'PYMUT'
+from pathlib import Path
+import sys
+source = Path(sys.argv[1]).read_text()
+out = Path(sys.argv[2])
+for name, anchor, replacement in (
+    ("shadow-rows", "if (!(whole_mip && packed_row == sh_rp))", "if (1 || !(whole_mip && packed_row == sh_rp))"),
+    ("pack-rows", "if (!verify_opaque && row_bytes == packed_row) memcpy(ss.cpu, plane, (size_t)bytes);",
+     "if (0 && !verify_opaque && row_bytes == packed_row) memcpy(ss.cpu, plane, (size_t)bytes);"),
+    ("strided-packed", "if (!verify_opaque && row_bytes == packed_row) memcpy(ss.cpu, plane, (size_t)bytes);",
+     "if (!verify_opaque) memcpy(ss.cpu, plane, (size_t)bytes);"),
+    ("partial-coalesced", "if (!(whole_mip && packed_row == sh_rp))",
+     "if (!((whole_mip || off.y != 0) && packed_row == sh_rp))"),
+):
+    if source.count(anchor) != 1:
+        raise SystemExit(f"{name}: BC upload mutation anchor changed")
+    (out / f"{name}.c").write_text(source.replace(anchor, replacement))
+PYMUT
+    unset S2A_TEST_NVK_DQ
+    for mut in shadow-rows pack-rows partial-coalesced strided-packed; do
+        case "$mut" in
+            shadow-rows) expected='BC shadow region count for tight' ;;
+            pack-rows) expected='BC pack copy count for tight' ;;
+            partial-coalesced) expected='BC shadow region count for partial-full-width' ;;
+            strided-packed) expected='BC upload byte-exact readback for strided' ;;
+        esac
+        src[2]="$out/$mut.c"
+        build "$bc_src" "$out/$mut"
+        log="$out/$mut.log"
+        rc=0
+        timeout 180 "$out/$mut" upload-layout > "$log" 2>&1 || rc=$?
+        if [ "$rc" != 1 ] || ! grep -Fq "$expected" "$log" ||
+            grep -qE 'Validation (Error|Warning)|VUID-|SYNC-HAZARD-' "$log"; then
+            cat "$log"
+            exit 1
+        fi
+        if [ "$mut" != strided-packed ] && grep -qF 'byte-exact readback' "$log"; then
+            cat "$log"
+            exit 1
+        fi
+        echo '【负对照开始】'
+        grep -F "$expected" "$log"
+        echo '【负对照结束】'
+        printf 'BC upload mutation %s caught\n' "$mut"
+    done
+    exit 0
+fi
 
 failed=0
 for mode in fragmented out-of-pool fresh-failure destroy-borrowed; do
