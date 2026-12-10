@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""OP_BIND_TEX1 快路的负对照：不写目标槽 / 分离槽不升代号 / 带 AT 的也走快路，各改一处
-t_rp_state 必须红在对应标记。源码树不动：变异体复制到 build/ 下重编。
+"""回放状态快路的负对照。各变异必须让 t_rp_state 红在对应标记。
 用法：python3 graphics/nvn/tests/tex1_fast_mutation_test.py
+源码树不动，每个变异体在临时目录重编。
 """
 import pathlib
 import subprocess
@@ -28,13 +28,25 @@ MUTANTS = [
      'ARGS(stage); VERL(tex[stage]);',
      'RED S3-tex1'),
     ('TEX1 快路不升分离槽代号',
-     'if (slot >= 128) LIVE(rp_tex_sep_gen[stage]++);',
+     'if (slot >= NVN_SEPTEX_SLOT0) LIVE(rp_tex_sep_gen[stage]++);',
      '',
      'RED S4-sep'),
-    ('带 AT 的槽也走快路',
-     'if (__builtin_expect(!(b1->slot & BIND_TEX1_AT), 1)) {',
-     'if (1) {',
+    ('带 AT 的槽不读游戏内存',
+     'const uint64_t h = bind_tex1_handle(b1);',
+     'p_bind_tex1 plain = *b1; plain.slot &= ~BIND_TEX1_AT; const uint64_t h = bind_tex1_handle(&plain);',
      'RED S5-at'),
+    ('推演写回录制里的延后句柄',
+     'if (!live) {\n        tmp.stage',
+     'if (!live) {\n        memcpy((uint64_t *)b->h, tmp.h, sizeof *h * (size_t)b->n);\n        tmp.stage',
+     'RED S6-defer-record'),
+    ('单槽 VBUF 忽略长度变更',
+     'if (d->address != b->addr || d->size != b->size)',
+     'if (d->address != b->addr)',
+     'RED S7-vbuf-size'),
+    ('推演缓存 UBO 脏位策略',
+     'if (live) ubo_dirty_split = enabled;',
+     'ubo_dirty_split = enabled;',
+     'RED S8-live-ubo-policy'),
 ]
 
 
@@ -68,7 +80,7 @@ def main() -> int:
                 print('%s：期望 %s，实得 rc=%s 输出 %s' % (why, want, r.returncode, r.stdout.strip()[-200:])); return 1
             print('  %s：已拦住（红在 %s）' % (why, want), flush=True)
         print('【负对照结束】', flush=True)
-    print('PASS: OP_BIND_TEX1 快路共 %d 个变异体全部被单测拦住' % len(MUTANTS))
+    print('PASS: 回放状态快路共 %d 个变异体全部被单测拦住' % len(MUTANTS))
     return 0
 
 

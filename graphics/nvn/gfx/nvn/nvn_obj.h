@@ -284,16 +284,21 @@ typedef struct { int32_t tbase, sbase; } p_bind_pool_bases;
 // command memory base + GetCommandMemoryUsed before each such bind (main+0x7c8964) and stores a handle there + 0x10 every frame (main+0xb7d0d4). The host keeps that word in the
 // game's command memory (hle_nvn.c rec_bind_tex1): slot carries BIND_TEX1_AT and a uint64_t address of the word follows the struct; the handle is read there at replay.
 // h is the handle as the game gives it (32 bits: texture ID | sampler ID << 20, all a patch writes); tbase / sbase are the numbering bases of the descriptor pools the command buffer
-// had bound (hle_nvn.c bind_handles), added when it is read. Read it with bind_rec, which gives a p_bind_handles
+// had bound (hle_nvn.c bind_handles), added by bind_tex1_handle when it is read.
 #define BIND_TEX1_AT 0x10000
 typedef struct { int32_t stage, slot; uint64_t h; int32_t tbase, sbase; } p_bind_tex1;
+static inline __attribute__((always_inline)) uint64_t bind_tex1_handle(const p_bind_tex1 *b) {
+    uint64_t hh = b->h;
+    if (b->slot & BIND_TEX1_AT) { uint64_t g; memcpy(&g, b + 1, 8); memcpy(&hh, (const void *)(uintptr_t)g, 8); }
+    const uint64_t tid = hh & 0xfffff, sid = (uint32_t)hh >> 20;
+    return (tid + (uint64_t)b->tbase) | (sid ? sid + (uint64_t)b->sbase : 0) << 20;   // texture ID 0 is the pool's first entry
+}
 static inline const p_bind_handles *bind_rec(uint32_t op, const void *a, p_bind_handles *t) {
     if (op != OP_BIND_TEX1) return (const p_bind_handles *)a;
-    const p_bind_tex1 *b = (const p_bind_tex1 *)a; uint64_t hh = b->h;
-    if (b->slot & BIND_TEX1_AT) { uint64_t g; memcpy(&g, b + 1, 8); memcpy(&hh, (const void *)(uintptr_t)g, 8); }
-    uint64_t tid = hh & 0xfffff, sid = (uint32_t)hh >> 20;
+    const p_bind_tex1 *b = a;
     t->stage = b->stage; t->first = b->slot & ~BIND_TEX1_AT; t->n = 1; t->defer = 0; t->src = 0;
-    t->h[0] = (tid + (uint64_t)b->tbase) | (sid ? sid + (uint64_t)b->sbase : 0) << 20; return t;   // texture ID 0 is the pool's first entry, as any other (11-02 Story of Seasons: its depth buffer at ID 0)
+    t->h[0] = bind_tex1_handle(b);
+    return t;
 }
 // Texture slots of a stage: 0-127 nvnCommandBufferBindTexture's (combined handles), 128-255 the separate texture binds. The driver keeps the two in tables of their own (c2 0x20 + 8 r and
 // 0x168 + 8 r, dm/gfx/tools/dmsh_build.py), which the shaders' reflection names as these slots, so a game may bind both kinds in the same frame (Monster Hunter Rise: BindTexture slot 0 beside separate slots 0-4)

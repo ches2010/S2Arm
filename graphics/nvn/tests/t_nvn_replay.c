@@ -972,8 +972,7 @@ static void t_deferred_bind(void) {   // 延后绑定：回放到这条时才读
     CHECK(rp_S.samp_bound[1][11] && rp_S.samp[1][11] == ((uint64_t)10 << 20)); // 句柄 0 属于录制时的池
 }
 
-// OP_BIND_TEX1 快路：非 defer / 无 AT / 单槽直接写 S->tex + 脏位；同值不脏；tbase/sbase 照加；
-// 128 起的分离槽要升 rp_tex_sep_gen；带 AT 的仍走通用解包（读游戏内存里的句柄）。
+// OP_BIND_TEX1：同值不脏，128 起的槽升分离槽代号，AT 每次读游戏内存。
 static void t_tex1_fast(void) {
     rp_state_reset();
     p_bind_tex1 b = { .stage = 1, .slot = 5, .h = 7u | 3u << 20, .tbase = 0, .sbase = 0 };
@@ -994,6 +993,119 @@ static void t_tex1_fast(void) {
     at.b.stage = 1; at.b.slot = 6 | BIND_TEX1_AT; at.guest = (uint64_t)(uintptr_t)&guest_h;
     CHECK(rp_state_op(OP_BIND_TEX1, &at, sizeof at) == 1 && rp_S.tex[1][6] == guest_h);
     if (rp_S.tex[1][6] != guest_h) printf("RED S5-at：AT 槽 6 = %#llx，期望 %#llx\n", (unsigned long long)rp_S.tex[1][6], (unsigned long long)guest_h);
+    const int slots[] = {0, 127, 128, 255, 256, -1};
+    for (int is_at = 0; is_at < 2; is_at++) for (unsigned i = 0; i < sizeof slots / sizeof *slots; i++) {
+        const int slot = slots[i];
+        const int valid = (unsigned)slot < RP_NTEX;
+        rp_state_reset();
+        rp_args_dirty[1] = 0;
+        const uint64_t sep = rp_tex_sep_gen[1], ver = rp_V.tex[1];
+        uint64_t patched = 0xabcdef0100100000ull;   // id 0、sampler 1；高 32 位不参与换算
+        at.b = (p_bind_tex1){1, slot | (is_at ? BIND_TEX1_AT : 0), is_at ? 0 : patched, 9, -2};
+        at.guest = (uint64_t)(uintptr_t)&patched;
+        CHECK(rp_state_op(OP_BIND_TEX1, &at, sizeof at) == 1);
+        CHECK(rp_args_dirty[1] == valid && (rp_V.tex[1] != ver) == valid);
+        CHECK(rp_tex_sep_gen[1] == sep + (valid && slot >= NVN_SEPTEX_SLOT0));
+        if (valid) {
+            CHECK(rp_S.tex[1][slot] == ((UINT64_MAX << 20) | 9));
+            if (is_at) {
+                patched = 3;   // sampler 0 不加池起点，必须重读原位补丁
+                CHECK(rp_state_op(OP_BIND_TEX1, &at, sizeof at) == 1 && rp_S.tex[1][slot] == 12);
+            }
+        }
+    }
+    at.b.stage = 6;
+    at.b.slot = BIND_TEX1_AT;
+    at.guest = (uint64_t)(uintptr_t)&guest_h;
+    const struct rp_ver bad_ver = rp_V;
+    CHECK(rp_state_op(OP_BIND_TEX1, &at, sizeof at) == 1 && !memcmp(&rp_V, &bad_ver, sizeof rp_V));
+}
+
+
+static void t_state_apply_bindings(void) {
+    rp_state_reset();
+    memset(rp_args_dirty, 0, sizeof rp_args_dirty);
+    memset(rp_bind_dirty, 0, sizeof rp_bind_dirty);
+    rp_pso_dirty = rp_dss_dirty = 0;
+    const struct rp_state original = rp_S;
+    const struct rp_target original_target = rp_R;
+    const struct rp_ver original_ver = rp_V;
+    const uint64_t sep = rp_tex_sep_gen[1];
+    struct rp_state predicted = rp_S;
+    struct rp_target target = rp_R;
+    uint8_t chg = RP_CHG_DSS;
+    const uint64_t tex1_patch = 5u | 7u << 20;
+    const struct { p_bind_tex1 b; uint64_t guest; } tex1 = {
+        {1, 255 | BIND_TEX1_AT, 0, 0, 0}, (uint64_t)(uintptr_t)&tex1_patch
+    };
+    CHECK(rp_state_apply(&predicted, &target, OP_BIND_TEX1, &tex1, sizeof tex1 + 8, &chg) == 1);
+    CHECK(predicted.tex[1][255] == tex1_patch && chg == (RP_CHG_DSS | RP_CHG_PIPE));
+    p_bind_handles plain = {.stage = 1, .first = 127, .n = 2, .h = {11, 12}};
+    CHECK(rp_state_apply(&predicted, &target, OP_BIND_TEX, &plain, sizeof plain + 8, &chg) == 1);
+    CHECK(predicted.tex[1][127] == 11 && predicted.tex[1][128] == 12);
+
+    uint64_t guest[] = {3u | 4u << 20, 2};
+    p_bind_handles later = {.stage = 1, .first = 128, .n = 2, .defer = 1, .src = (uint64_t)(uintptr_t)guest};
+    const p_bind_pool_bases bases = {10, 20};
+    memcpy(later.h + 2, &bases, sizeof bases);
+    p_bind_handles saved = later;
+    CHECK(rp_state_apply(&predicted, &target, OP_BIND_TEX, &later, sizeof later + 8, &chg) == 1);
+    CHECK(predicted.tex[1][128] == (13u | 24u << 20) && predicted.tex[1][129] == 12);
+    CHECK(!memcmp(&later, &saved, sizeof later));   // 推演不能改录制里的句柄数组
+    if (memcmp(&later, &saved, sizeof later)) puts("RED S6-defer-record");
+
+    const p_bind_vbuf_single single = {.first = 15, .size = UINT32_MAX, .addr = 0x123400005678ull};
+    const p_bind_vbuf multi = {.first = 0, .n = 2, .r = {{200, 24}, {300, 0x100000050ull}}};
+    CHECK(rp_state_apply(&predicted, &target, OP_BIND_VBUF, &single, sizeof single + 8, &chg) == 1);
+    CHECK(rp_state_apply(&predicted, &target, OP_BIND_VBUF, &multi, sizeof multi + 8, &chg) == 1);
+    CHECK(predicted.vbuf[15].address == single.addr && predicted.vbuf[15].size == UINT32_MAX);
+    CHECK(predicted.vbuf[0].address == 200 && predicted.vbuf[1].address == 300 && predicted.vbuf[1].size == 0x100000050ull);
+
+    for (int i = 0; i < 2; i++) {
+        const uint32_t op = i ? OP_BIND_SSBO : OP_BIND_UBO;
+        const p_bind_buf ordinary = {1, 15, 0x8900, 0x200000004ull};
+        const NVNbufferRange range = {0x8800, 96};
+        const p_bind_buf deferred = {1 | BIND_BUF_DEFER, 14, (uint64_t)(uintptr_t)&range, 17};
+        p_bind_buf (*dst)[16] = i ? predicted.ssbo : predicted.ubo;
+        CHECK(rp_state_apply(&predicted, &target, op, &ordinary, sizeof ordinary + 8, &chg) == 1);
+        CHECK(rp_state_apply(&predicted, &target, op, &deferred, sizeof deferred + 8, &chg) == 1);
+        CHECK(dst[1][15].addr == 0x8900 && dst[1][15].size == ordinary.size);
+        CHECK(dst[1][14].stage == 1 && dst[1][14].index == 14 && dst[1][14].addr == 0x9800 && dst[1][14].size == 96);
+    }
+    CHECK(!memcmp(&rp_S, &original, sizeof rp_S) && !memcmp(&rp_R, &original_target, sizeof rp_R));
+    CHECK(!memcmp(&rp_V, &original_ver, sizeof rp_V) && rp_tex_sep_gen[1] == sep);
+    CHECK(!rp_pso_dirty && !rp_dss_dirty && !rp_args_dirty[1] && !rp_bind_dirty[1] && !rp_args_ubo[1]);
+
+    guest[0] = 22u | 6u << 20;
+    CHECK(rp_state_op(OP_BIND_TEX, &later, sizeof later + 8) == 1);
+    CHECK(rp_S.tex[1][128] == (32u | 26u << 20) && rp_S.tex[1][129] == 12);
+    CHECK(later.h[0] == rp_S.tex[1][128] && rp_tex_sep_gen[1] == sep + 1);
+    CHECK(rp_state_op(OP_BIND_VBUF, &single, sizeof single + 8) == 1);
+    const uint64_t vbuf_ver = rp_V.vbuf;
+    CHECK(rp_state_op(OP_BIND_VBUF, &single, sizeof single + 8) == 1 && rp_V.vbuf == vbuf_ver);
+    p_bind_vbuf_single longer = single;
+    longer.size--;
+    CHECK(rp_state_op(OP_BIND_VBUF, &longer, sizeof longer + 8) == 1);
+    CHECK(rp_S.vbuf[15].size == longer.size && rp_V.vbuf != vbuf_ver);
+    if (rp_S.vbuf[15].size != longer.size || rp_V.vbuf == vbuf_ver) puts("RED S7-vbuf-size");
+
+#ifdef S2A_TEST_TREG_SCRUB
+    // 推演查开关时不许替真实回放缓存它。两次读取之间模拟诊断配置变化。
+    rp_state_reset();
+    predicted = rp_S;
+    chg = RP_CHG_DSS;
+    const int split = g_ubo_split_flag;
+    g_ubo_split_flag = 0;
+    const p_bind_buf ubo = {1, 0, 0x1000, 4};
+    CHECK(rp_state_apply(&predicted, &target, OP_BIND_UBO, &ubo, sizeof ubo + 8, &chg) == 1);
+    CHECK(chg == (RP_CHG_DSS | RP_CHG_PIPE));
+    g_ubo_split_flag = 1;
+    rp_args_dirty[1] = 0;
+    CHECK(rp_state_op(OP_BIND_UBO, &ubo, sizeof ubo + 8) == 1 && rp_args_ubo[1] && !rp_args_dirty[1]);
+    if (!rp_args_ubo[1] || rp_args_dirty[1]) puts("RED S8-live-ubo-policy");
+    g_ubo_split_flag = split;
+    rp_state_reset();
+#endif
 }
 
 static void t_program_stages(void) {
@@ -12484,6 +12596,7 @@ int main(int argc, char **argv) {
     t_bad_record();
     t_dirty_bits();
     t_tex1_fast();
+    t_state_apply_bindings();
     t_deferred_bind();
     t_program_stages();
     t_program_bind_stages();

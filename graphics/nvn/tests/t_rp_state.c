@@ -64,7 +64,8 @@ int main(void) {
     q_draw(&st_b);
     end(&st_b);
 
-    t_tex1_fast();   // OP_BIND_TEX1 快路 + 脏位 / 分离槽代号 / AT 回退
+    t_tex1_fast();
+    t_state_apply_bindings();
     st_gd0 = g_gdraws;
     pthread_t ta, tb;
     pthread_create(&ta, NULL, thr_a, NULL);
