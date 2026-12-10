@@ -9706,6 +9706,146 @@ static void t_pipe_fail_table(void) {
     g_pipe_rc = 0; g_pipe_why = NULL; nvn_be_set_frame(0); pass_fresh();
 }
 
+#ifdef S2A_TEST_PFAIL_BLOOM
+uint64_t rp_test_pfail_hash_count(void);
+
+static struct nvn_gpu_shader_s g_pfail_bloom_sh[1000];
+
+static void t_pfail_bloom_draws(int baseline) {
+    pf_setup();
+    const int before_gets = g_pipe_gets, before_draws = g_gdraws;
+    g_pipe_rc = NVN_GPU_E_COMPILE;
+    pf_draws(1, 4, -1);
+    CHECK(g_pipe_gets == before_gets + 1);
+    g_pipe_rc = 0;
+    const uint64_t before_hashes = rp_test_pfail_hash_count();
+    const nvn_gpu_shader failed = g_fprog.sh[0];
+    for (unsigned i = 0; i < sizeof g_pfail_bloom_sh / sizeof g_pfail_bloom_sh[0]; i++) {
+        g_fprog.sh[0] = &g_pfail_bloom_sh[i];
+        pf_draws(1, 4, -1);
+    }
+    const uint64_t hashes = rp_test_pfail_hash_count() - before_hashes;
+    printf("PFAIL Bloom unrelated draws: full hashes %llu/1000\n", (unsigned long long)hashes);
+    CHECK(g_pipe_gets == before_gets + 1001 && g_gdraws == before_draws + 1000);
+    CHECK(baseline ? hashes == 1000 : hashes <= 12);
+    g_fprog.sh[0] = failed;
+    pf_draws(5, 4, -1);
+    CHECK(g_pipe_gets == before_gets + 1001);
+    CHECK(nvn_unimpl_count("gpu", "pipe_get_cached_fail") == 5);
+    pass_fresh();
+}
+
+#ifndef S2A_TEST_PFAIL_BASELINE
+uint64_t rp_test_pfail_mask(const nvn_gpu_pipe_desc *d);
+uint64_t rp_test_pfail_bits(void);
+size_t rp_test_pfail_retry_count(void);
+void rp_test_pfail_record(const nvn_gpu_pipe_desc *d);
+void rp_test_pfail_peek(const uint8_t *rec, const p_set_rt *rt);
+static nvn_gpu_pipe_desc g_pfail_peek_desc;
+static unsigned g_pfail_peek_kicks;
+
+int rp_shader_peek(const struct rp_state *state, const struct rp_shader_req *req, const struct rp_prog **out) {
+    (void)state; (void)req;
+    *out = &g_fprog;
+    return 0;
+}
+int nvn_vk_pipe_demand_kick_urgent(const nvn_gpu_pipe_desc *d, const uint8_t identity[32],
+                                  nvn_gpu_pipe *out, int *fresh) {
+    (void)identity; (void)fresh;
+    g_pfail_peek_kicks++;
+    g_pfail_peek_desc = *d;
+    *out = &g_fpipe;
+    return 2;   // RP_FU_DEMAND_READY
+}
+
+static void t_pfail_mask_stages(void) {
+    nvn_gpu_pipe_desc d = {0};
+    for (unsigned i = 0; i < 5; i++) d.st[i].sh = &g_fsh[i];
+    const uint64_t seed = rp_test_pfail_mask(&d);
+    for (unsigned i = 0; i < 5; i++) {
+        int changed = 0;
+        for (unsigned j = 0; j < 64; j++) {
+            d.st[i].sh = &g_pfail_bloom_sh[j];
+            changed |= rp_test_pfail_mask(&d) != seed;
+        }
+        CHECK(changed);
+        d.st[i].sh = &g_fsh[i];
+    }
+    d.poly.mode = NVN_POLYGON_MODE_LINE;
+    CHECK(rp_test_pfail_mask(&d) == seed);
+}
+
+static void pf_draw_line(void) {
+    stream s = {0};
+    put_set_rt(&s, &g_pf_rt, NULL);
+    p_bind_state *bs = put(&s, OP_BIND_STATE, sizeof *bs);
+    bs->kind = 4;
+    const poly_st poly = {0, NVN_FRONT_FACE_CCW, NVN_POLYGON_MODE_LINE, 0};
+    memcpy(bs->bytes, &poly, sizeof poly);
+    q_draw(&s);
+    end(&s); submit1(&s); fake_complete(NVN_GPU_DONE_OK);
+}
+static void t_pfail_bloom_retry(void) {
+    pf_setup();
+    const int gets = g_pipe_gets;
+    nvn_be_set_frame(100); g_pipe_rc = NVN_GPU_E_OOM;
+    pf_draws(1, 4, -1);
+    CHECK(rp_test_pfail_retry_count() == 1);
+    nvn_be_set_frame(129);
+    pf_draws(1, 4, -1);
+    CHECK(g_pipe_gets == gets + 1);
+    nvn_be_set_frame(130); g_pipe_rc = 0;
+    pf_draws(1, 4, -1);
+    CHECK(g_pipe_gets == gets + 2 && rp_test_pfail_retry_count() == 0);
+    CHECK(rp_test_pfail_bits() != 0);
+    const uint64_t before = rp_test_pfail_hash_count();
+    pf_draws(1, 4, -1);
+    CHECK(rp_test_pfail_hash_count() == before);
+
+    pf_setup();
+    CHECK(rp_test_pfail_bits() == 0);
+    const int before_fallback = g_pipe_gets;
+    g_pipe_rc = NVN_GPU_E_UNSUPPORTED;
+    pf_draw_line();
+    CHECK(nvn_unimpl_count("gpu", "polygon_mode_not_fill") == 1);
+    CHECK(g_pipe_gets == before_fallback + 2 && g_last_pdesc.poly.mode == NVN_POLYGON_MODE_FILL);
+    g_pipe_rc = 0;
+    pf_draws(1, 4, NVN_FACE_NONE);   // 同一组着色器的填充管线不应被失败的线框键挡下。
+    CHECK(g_pipe_gets == before_fallback + 3);
+    pf_draw_line();
+    CHECK(g_pipe_gets == before_fallback + 3 && nvn_unimpl_count("gpu", "pipe_get_cached_fail") == 1);
+    nvn_be_set_frame(0);
+    pass_fresh();
+}
+static void t_pfail_bloom_peek(void) {
+    pf_setup();
+    g_fprog.identity[0] = 1;
+    stream s = {0};
+    q_draw(&s);
+    const p_set_rt rt = {.n = 1, .color = {&g_pf_rt}};
+    g_pfail_peek_kicks = 0;
+    rp_test_pfail_peek(s.b, &rt);
+    CHECK(g_pfail_peek_kicks == 1);
+    rp_test_pfail_record(&g_pfail_peek_desc);
+    const uint64_t before = rp_test_pfail_hash_count();
+    rp_test_pfail_peek(s.b, &rt);
+    CHECK(g_pfail_peek_kicks == 1 && rp_test_pfail_hash_count() == before + 1);
+    nvn_gpu_pipe_desc other = g_pfail_peek_desc;
+    for (unsigned i = 0; i < 64; i++) {
+        other.st[0].sh = &g_pfail_bloom_sh[i];
+        const uint64_t mask = rp_test_pfail_mask(&other);
+        if ((rp_test_pfail_bits() & mask) != mask) break;
+    }
+    const uint64_t unrelated = rp_test_pfail_mask(&other);
+    CHECK((rp_test_pfail_bits() & unrelated) != unrelated);
+    g_fprog.sh[0] = other.st[0].sh;
+    rp_test_pfail_peek(s.b, &rt);
+    CHECK(g_pfail_peek_kicks == 2 && rp_test_pfail_hash_count() == before + 1);
+    pass_fresh();
+}
+#endif
+#endif
+
 // 状态记录里不是状态的位（位域没占满的填充：游戏状态对象没写到的内存残留）不进管线描述：每类状态、残留填什么，交给后端的描述都逐字节等于残留为 0 的那份
 //   （后端按整份字节判等与散列，逐字节相等就是同一条管线；按需后台的待定表也按整份字节比）。负对照：只差一个有定义的位，描述必须不同。
 //   残留取遍单个位与全 1：期望值（残留为 0 的那份）由用例自己拼，不依赖被测的清零。
@@ -12452,6 +12592,18 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--gpu-land-destroy")) { t_gpu_land_destroy(); printf("gpu land destroy: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--gpu-land")) { t_gpu_land_concurrent(); printf("gpu land: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--gpu-land-merge")) { t_gpu_land_merge(); printf("gpu land merge: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }
+#endif
+#ifdef S2A_TEST_PFAIL_BLOOM
+    if (argc == 2 && (!strcmp(argv[1], "--pfail-bloom") || !strcmp(argv[1], "--pfail-baseline"))) {
+        t_pfail_bloom_draws(!strcmp(argv[1], "--pfail-baseline"));
+#ifndef S2A_TEST_PFAIL_BASELINE
+        t_pfail_mask_stages();
+        t_pfail_bloom_retry();
+        t_pfail_bloom_peek();
+#endif
+        printf("PFAIL Bloom: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail != 0;
+    }
 #endif
     if (argc > 1 && !strcmp(argv[1], "--pass-plan-bench")) { bench_pass_plan(); return g_fail != 0; }
     if (argc > 1 && !strcmp(argv[1], "--frec-gputex")) { t_frec_gputex_load(); t_frec_gputex_3d(); t_frec_end_cmp(); t_frec_memd(); t_frec_reg_changes(); t_frec_pass_reset(); t_frec_img_diff(); printf("frec gputex: %d checks, %d failures\n", g_checks, g_fail); return g_fail != 0; }

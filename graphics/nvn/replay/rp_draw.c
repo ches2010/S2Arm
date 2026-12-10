@@ -573,7 +573,26 @@ static unsigned g_pfail_ncls;
 static uint64_t g_pfail_win;   // 上次汇总后有没有新的失败 / 挡下（没有就不打汇总行）
 static nvn_hmap g_pipe_bad = {.klen = sizeof(rp_pfail_k)};     // 进了失败表的：值 = 类号 + 1
 static nvn_hmap g_pipe_retry = {.klen = sizeof(rp_pfail_k)};   // 暂时性失败等重试的：值 = pso_retry_pack(重试帧, 连续失败次数)
+// 失败表键包含全部状态；这里只按同一组着色器快拒。旧位只会增加精确查表。
+static uint64_t g_pfail_sh_bloom;
+static inline uint64_t rp_pfail_sh_rot(uint64_t p, unsigned n) { return p << n | p >> (64 - n); }
+static inline __attribute__((always_inline)) uint64_t rp_pfail_sh_mask(const nvn_gpu_pipe_desc *d) {
+    uint64_t h = (uintptr_t)d->st[0].sh
+        ^ rp_pfail_sh_rot((uintptr_t)d->st[1].sh, 13)
+        ^ rp_pfail_sh_rot((uintptr_t)d->st[2].sh, 27)
+        ^ rp_pfail_sh_rot((uintptr_t)d->st[3].sh, 39)
+        ^ rp_pfail_sh_rot((uintptr_t)d->st[4].sh, 51);
+    h = (h ^ (h >> 33)) * 0xff51afd7ed558ccdull;
+    h ^= h >> 29;
+    return (1ull << (h & 63)) | (1ull << ((h >> 32) & 63));
+}
+static inline __attribute__((always_inline)) int rp_pfail_may_hit(const nvn_gpu_pipe_desc *d) {
+    if (!g_pipe_bad.n && !g_pipe_retry.n) return 0;
+    const uint64_t m = rp_pfail_sh_mask(d);
+    return (g_pfail_sh_bloom & m) == m;
+}
 static void rp_pfail_reset(void) {
+    g_pfail_sh_bloom = 0;
     free(g_pipe_bad.slots); nvn_hm_init(&g_pipe_bad, sizeof(rp_pfail_k));
     free(g_pipe_retry.slots); nvn_hm_init(&g_pipe_retry, sizeof(rp_pfail_k));
     memset(g_pfail_cls, 0, sizeof g_pfail_cls); g_pfail_ncls = 0; g_pfail_win = 0;
@@ -590,6 +609,7 @@ static int rp_pfail_hit(const rp_pfail_k *k) {
 static void rp_pfail_note(rp_pfail_k k, const nvn_gpu_pipe_desc *d, int code, const char *why) {
     const int kind = rp_pfail_kind(code);
     if (kind == RP_PFAIL_NONE) return;
+    g_pfail_sh_bloom |= rp_pfail_sh_mask(d);   // 点 / 线退回填充只改 poly，着色器身份仍是原键的。
     char reason[sizeof g_pfail_cls[0].reason]; rp_pfail_reason(code, why, reason, sizeof reason);
     const rp_pfail_sig sig = rp_pfail_sig_of(d);
     unsigned c = 0;
@@ -3562,7 +3582,7 @@ afbc_draw_rebind:;
         nvn_gpu_pipe np = NULL; nvn_gpu_err err = {0};
         const uint64_t pg0_ = tm_ ? dt_now() : 0;
         // 失败表（见 rp_pfail_kind）：表空时不算摘要；在表里 / 还在退避期的不交后端，跳过这笔
-        const int pf_have = g_pipe_bad.n || g_pipe_retry.n;
+        const int pf_have = rp_pfail_may_hit(&pd);
         rp_pfail_k pfk = {0, 0}; if (pf_have) pfk = rp_pfail_key(&pd);
         if (pf_have && rp_pfail_hit(&pfk)) { nvn_unimpl("gpu", "pipe_get_cached_fail", rec); g_skips++; g_pipe = NULL; goto draw_done; }
         const poly_st pf_poly0 = pd.poly;   // 点 / 线退回填充重试会改描述；失败表的键按本笔原样算
