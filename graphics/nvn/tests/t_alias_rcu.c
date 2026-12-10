@@ -11,6 +11,7 @@ enum { PAGE = 4096, SESSIONS = 96, REMAPS = 24, READERS = 4 };
 static uint8_t pool[2 * PAGE];
 static const uint64_t virt = UINT64_C(0x7000000000);
 static _Atomic unsigned pinned, ready, reading, stop, first_read;
+static uint64_t reader_checks[READERS];
 static _Thread_local int pause_after_pin;
 
 size_t nvn_dirty_page_size(void) { return PAGE; }
@@ -86,13 +87,19 @@ static void *read_mappings(void *arg) {
     atomic_fetch_add_explicit(&ready, 1, memory_order_release);
     wait_for(&reading, 1);
     do {
-        const uint64_t at = virt + 19 + id;
-        const uint64_t p = buf_address(at, 32);
-        assert(p == at || p == (uintptr_t)pool + 19 + id || p == (uintptr_t)pool + PAGE + 19 + id);
+        const uint64_t off = 19 + id + (n & 2047), len = 16 + (n & 63);
+        const uint64_t at = virt + off, upper = at + 3 * PAGE;
+        const uint64_t p = buf_address(at, len);
+        const uint64_t q = buf_address(upper, len);
+        assert(p == at || p == (uintptr_t)pool + off || p == (uintptr_t)pool + PAGE + off);
+        assert(q == upper || q == (uintptr_t)pool + off || q == (uintptr_t)pool + PAGE + off);
         assert(buf_address(virt + PAGE - 16, 32) == virt + PAGE - 16);
+        assert(buf_address(at + PAGE, len) == at + PAGE);
+        assert(buf_address(at + 4 * PAGE, len) == at + 4 * PAGE);
         ++n;
         if (n == 1) atomic_fetch_add_explicit(&first_read, 1, memory_order_release);
     } while (!atomic_load_explicit(&stop, memory_order_relaxed));
+    reader_checks[id] = n * 5;
     return NULL;
 }
 
@@ -108,19 +115,48 @@ static void test_concurrent_sessions(void) {
     wait_for(&first_read, READERS);
     for (unsigned i = 0; i < SESSIONS; i++) {
         open_submit();
-        for (unsigned j = 0; j < REMAPS; j++)
-            assert(rp_buf_alias_set(virt, PAGE, (uintptr_t)pool + (j & 1) * PAGE));
+        for (unsigned j = 0; j < REMAPS; j++) {
+            const uint64_t phys = (uintptr_t)pool + (j & 1) * PAGE;
+            assert(rp_buf_alias_set(virt, PAGE, phys));
+            assert(rp_buf_alias_set(virt + 3 * PAGE, PAGE, phys));
+            assert(rp_buf_alias_set(virt + 3 * PAGE, PAGE, 0));
+        }
         rp_buf_reset();
     }
     atomic_store_explicit(&stop, 1, memory_order_relaxed);
     for (unsigned i = 0; i < READERS; i++) assert(!pthread_join(readers[i], NULL));
     open_submit();
     assert(!g_alias_deferred && !g_alias_readers);
-    printf("✓ t_alias_rcu：%d 个会话、%d 次重映射、%d 个并发查找线程\n", SESSIONS, SESSIONS * REMAPS, READERS);
+    uint64_t checks = 0;
+    for (unsigned i = 0; i < READERS; i++) checks += reader_checks[i];
+    printf("✓ t_alias_rcu：%d 个会话、%d 次映射变更、%d 个并发查找线程、%llu 次地址核对\n",
+           SESSIONS, 3 * SESSIONS * REMAPS, READERS, (unsigned long long)checks);
+}
+
+static void *probe_generation(void *arg) {
+    (void)arg;
+    const uint64_t at = virt + 11;
+    assert(buf_address(at, 16) == (uintptr_t)pool + 11);
+    assert(rp_alias_memo_probe(at, 16));
+    // 保持副本指针不变，单独证明代际检查可以拦住地址重用后的旧备忘。
+    alias_gen_bump();
+    assert(!rp_alias_memo_probe(at, 16) && "单独推进代际必须废弃旧区间");
+    return NULL;
+}
+
+static void test_generation_guard(void) {
+    assert(rp_buf_alias_set(virt, PAGE, (uintptr_t)pool));
+    pthread_t reader;
+    assert(!pthread_create(&reader, NULL, probe_generation, NULL));
+    assert(!pthread_join(reader, NULL));
+    rp_buf_reset();
+    open_submit();
+    assert(!g_alias_deferred && !g_alias_readers);
 }
 
 int main(void) {
     test_paused_reader();
     test_concurrent_sessions();
+    test_generation_guard();
     return 0;
 }

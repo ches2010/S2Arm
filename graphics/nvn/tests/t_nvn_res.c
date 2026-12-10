@@ -267,12 +267,74 @@ static void t_res_tex_unarmed(void) {
 }
 
 // 每笔 resolve 的地址换算 / 序号查存储备忘（C 波方案 2）：
-//   别名：64 格直接映射，键 = 地址 + 长度 + 别名表代际 + 发布副本指针；同笔第二次命中、换长度 miss、换物理段 miss、池销毁 miss。
+//   别名：按映射区间或空洞复用。表代际与发布副本仍共同判定，换物理段或销毁池后旧条目失效。
 //   序号：64 格直接映射，键 = 序号 + g_ser_gen；同序号第二次命中、删除后同序号重建 miss。
 static int g_memo_window_probe = -1;
 static void memo_pub_window(void) {   // alias_pub 换了副本、还没推进代际的那一刻（持 g_bmu，只许读原子量与线程局部的备忘）
     g_memo_window_probe = rp_alias_memo_probe(0x7100000000ull + 0x100, 0x40);
 }
+static uint64_t g_memo_envelope_addr, g_memo_envelope_result;
+static void memo_envelope_window(void) {
+    g_memo_envelope_result = rp_alias_test_resolve(g_memo_envelope_addr, 4);
+}
+
+static void t_alias_range_memo(void) {
+    rp_buf_reset();
+    static _Alignas(4096) uint8_t amem[0x10000];
+    const uint64_t phys = (uintptr_t)amem, virt = UINT64_C(0x7200000000);
+    nvn_be_pool_add(amem, sizeof amem);
+    CHECK(rp_buf_alias_set(virt, 0x4000, phys));
+
+    // 新映射在原包络外。副本刚换上、代际尚未动时，旧包络不能拦这次查询。
+    g_memo_envelope_addr = virt + 0x8010;
+    g_memo_envelope_result = 0;
+    rp_alias_pub_hook = memo_envelope_window;
+    CHECK(rp_buf_alias_set(virt + 0x8000, 0x2000, phys + 0x8000));
+    rp_alias_pub_hook = NULL;
+    CHECK(g_memo_envelope_result == phys + 0x8010);
+    CHECK(rp_alias_test_resolve(virt + 0x8010, 4) == phys + 0x8010);
+
+    rp_alias_memo_test_reset();
+    CHECK(rp_alias_test_resolve(virt - 0x100, 0x100) == virt - 0x100);
+    CHECK(rp_alias_test_resolve(virt + 0xa000, 0) == virt + 0xa000);
+    CHECK(rp_alias_test_resolve(UINT64_MAX, 1) == UINT64_MAX);
+    uint64_t hits = 0, lookups = 0;
+    rp_alias_memo_stats(&hits, &lookups);
+    CHECK(lookups == 0 && hits == 0);   // 包络外没有进入别名备忘，也没有进入其后的 RCU 查找
+    CHECK(!rp_alias_memo_probe(virt - 0x100, 0x100));
+
+    CHECK(rp_alias_test_resolve(virt + 0x20, 16) == phys + 0x20);
+    CHECK(rp_alias_test_resolve(virt + 0x2345, 7) == phys + 0x2345);
+    CHECK(rp_alias_test_resolve(virt + 0x3ff0, 16) == phys + 0x3ff0);
+    CHECK(rp_alias_test_resolve(virt + 0x3fff, 0) == phys + 0x3fff);
+    rp_alias_memo_stats(&hits, &lookups);
+    CHECK(hits == 3 && lookups == 4);
+    CHECK(rp_alias_test_resolve(virt + 0x3ff0, 17) == virt + 0x3ff0);
+    CHECK(!rp_alias_memo_probe(virt + 0x3ff0, 17));
+    CHECK(rp_alias_test_resolve(virt + 0x4000, 0) == virt + 0x4000);
+    rp_alias_memo_stats(&hits, &lookups);
+    const uint64_t gap_hits = hits;
+    CHECK(rp_alias_test_resolve(virt + 0x5010, 32) == virt + 0x5010);
+    rp_alias_memo_stats(&hits, &lookups);
+    CHECK(hits == gap_hits + 1);
+    CHECK(rp_alias_memo_probe(virt + 0x6050, 7));
+
+    CHECK(rp_buf_alias_set(virt + 0x6000, 0x1000, phys + 0x6000));
+    CHECK(!rp_alias_memo_probe(virt + 0x6050, 7));
+    CHECK(rp_alias_test_resolve(virt + 0x6050, 7) == phys + 0x6050);
+    CHECK(rp_buf_alias_set(virt + 0x6200, 0x100, 0));   // 切分：旧的映射不能盖过新空洞
+    CHECK(!rp_alias_memo_probe(virt + 0x6210, 8));
+    CHECK(rp_alias_test_resolve(virt + 0x6210, 8) == virt + 0x6210);
+    CHECK(rp_alias_memo_probe(virt + 0x6250, 12));
+    CHECK(rp_buf_alias_set(virt + 0x6000, 0x1000, 0));   // 删除后空洞扩大，旧代际必须失效
+    CHECK(!rp_alias_memo_probe(virt + 0x6250, 12));
+    CHECK(rp_alias_test_resolve(virt + 0x6050, 7) == virt + 0x6050);
+    CHECK(rp_alias_memo_probe(virt + 0x7050, 12));
+
+    nvn_be_pool_del(amem);
+    rp_buf_reset();
+}
+
 static void t_res_resolve_memos(void) {
     extern void rp_buf_reset(void);
     extern int rp_buf_alias_set(uint64_t, uint64_t, uint64_t);
@@ -304,10 +366,10 @@ static void t_res_resolve_memos(void) {
     CHECK(rp_alias_test_resolve(virt + 0x100, 0x40) == phys + 0x4100);
     rp_alias_memo_stats(&h1, &l1);
     CHECK(h1 == hz && l1 == lz + 1);
-    // 同一地址换长度、且哈希撞回同一格：前置不得命中（结果仍由原路给出）
+    // 同一映射内换长度也命中；长度仍需落在区间内。
     CHECK(rp_alias_test_resolve(virt + 0x100, 0x87) == phys + 0x4100);
     rp_alias_memo_stats(&h1, &l1);
-    CHECK(h1 == hz && l1 == lz + 2);
+    CHECK(h1 == hz + 1 && l1 == lz + 2);
     // 池销毁：别名撤掉，这个虚拟地址回到身份映射；表空时走一次 load 快路径，旧条目不得命中
     nvn_be_pool_del(amem);
     CHECK(rp_alias_test_resolve(virt + 0x100, 0x40) == virt + 0x100);
@@ -317,7 +379,7 @@ static void t_res_resolve_memos(void) {
     CHECK(rp_buf_alias_set(virt, 0x8000, phys));
     CHECK(rp_alias_test_resolve(virt + 0x100, 0x40) == phys + 0x100);
     rp_alias_memo_stats(&h1, &l1);
-    CHECK(h1 == hz && l1 == lz + 3);
+    CHECK(h1 == hz + 1 && l1 == lz + 3);
     nvn_be_pool_del(amem);
 
     tex_t t = mk_tex(5000, 0x1000, NVN_FORMAT_RGBA8, 8, 8, 1, 0);
@@ -1211,6 +1273,7 @@ int main(int argc, char **argv) {
     t_res_tex_epoch_unrelated();
     t_res_tex_unarmed();
     t_res_resolve_memos();
+    t_alias_range_memo();
     t_linear_unarmed_retry();
     t_res_bind_fast();
     t_res_drv0_binst();

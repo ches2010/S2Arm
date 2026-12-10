@@ -5,7 +5,7 @@
 """每笔 resolve 的地址换算 / 序号查存储备忘（C 波方案 2）的点变异。
 
 正对照：t_nvn_res 整套绿。每个变异体在 build/ 下的副本里重编 rp_buf_alias.inc 或 rp_res.c：
-  别名备忘少比发布副本 / 长度，序号备忘少比 g_ser_gen，t_res_resolve_memos 的对应断言必须红。
+  别名备忘漏副本、代际、右界或包络发布，序号备忘少比 g_ser_gen，必须命中各自的断言。
 源码树不动。
 
 用法：python3 resolve_memo_mutation_test.py
@@ -15,6 +15,8 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+from alias_rcu_sanitizer_test import build as build_alias_rcu
 
 ROOT = Path(__file__).resolve().parents[3]
 OUT = ROOT / 'build/resolve-memo-mutations'
@@ -64,20 +66,45 @@ def run(name, target, code, extra=None, strict=False):
     return subprocess.run([str(exe), '--resolve-memos'], capture_output=True, text=True, cwd=ROOT, timeout=120)
 
 
-ALIAS_COND = 'return e->gen == gen && e->pub == pub && e->addr == addr && e->len == len;'
+ALIAS_COND = 'return e->gen == gen && e->pub == pub && addr >= e->lo && addr < e->hi && len <= e->hi - addr;'
+BOUNDS_MAX = '    __atomic_store_n(&g_alias_max, alias_count ? aliases[alias_count - 1].hi : 0, __ATOMIC_RELAXED);'
 SERIAL_COND = 'if (e->gen == gen && e->serial == serial) { g_serial_memo.hits++; return e->x; }'
 
 MUTANTS = [
     ('别名备忘忽略发布副本', BUF,
-     ALIAS_COND, 'return e->gen == gen && e->addr == addr && e->len == len;',
+     ALIAS_COND, ALIAS_COND.replace('e->pub == pub && ', ''),
      'g_memo_window_probe == 0'),
-    ('别名备忘忽略长度', BUF,
-     ALIAS_COND, 'return e->gen == gen && e->pub == pub && e->addr == addr;',
-     'h1 == hz && l1 == lz + 2'),
+    ('别名备忘忽略右界长度', BUF,
+     ALIAS_COND, ALIAS_COND.replace(' && len <= e->hi - addr', ''),
+     'rp_alias_test_resolve(virt + 0x3ff0, 17) == virt + 0x3ff0'),
+    ('别名包络漏更新右界', BUF,
+     BOUNDS_MAX, '',
+     'rp_alias_test_resolve(virt + 0x8010, 4) == phys + 0x8010'),
+    ('别名包络读取奇数发布', BUF,
+     '    if (seq & 1) return 0;', '',
+     'g_memo_envelope_result == phys + 0x8010'),
     ('序号备忘忽略 g_ser_gen', RES,
      SERIAL_COND, 'if (e->serial == serial) { g_serial_memo.hits++; return e->x; }',
      'rp_serial_test_resolve(t.serial) == NULL'),
 ]
+
+
+def run_generation_mutation(alias, buf):
+    expected = '单独推进代际必须废弃旧区间'
+    directory = OUT / 'no-alias-generation'
+    directory.mkdir(exist_ok=True)
+    assert alias.count(ALIAS_COND) == 1, '别名代际变异锚点不唯一'
+    (directory / 'rp_buf.c').write_text(buf, encoding='utf-8')
+    (directory / 'rp_buf_alias.inc').write_text(
+        alias.replace(ALIAS_COND, ALIAS_COND.replace('e->gen == gen && ', '')), encoding='utf-8')
+    inc = [ROOT / 'graphics/nvn' / x for x in ('replay', 'gfx/nvn', 'gfx/nvn/include', 'gfx/tex', 'gfx')]
+    exe = directory / 't'
+    # 这个变异使用直接包含生产模块的夹具，保持发布指针不动，单独推进代际。
+    build_alias_rcu(exe, [directory, *inc], extra_flags=['-Wno-unused-parameter'])
+    r = subprocess.run([str(exe)], capture_output=True, text=True, cwd=ROOT, timeout=120)
+    if r.returncode == 0 or expected not in r.stderr:
+        raise SystemExit('别名备忘忽略代际：未命中预期断言\n' + r.stdout + r.stderr)
+    print(f'  别名备忘忽略代际：已拦住（红在「{expected}」）', flush=True)
 
 
 def main():
@@ -104,7 +131,7 @@ def main():
             r = run('m%d' % i, RES, base_res.replace(old, new))
         if r.returncode == 0:
             raise SystemExit(name + '：变异体居然通过了')
-        if r.returncode < 0:
+        if r.returncode < 0 and target == RES:
             # 12-10 定因：「序号备忘忽略 g_ser_gen」把已释放的旧存储交回生产路径（贴图释放里按序号再查一次），
             #   Linux 上当场用已释放内存崩（SIGSEGV），到不了期望断言；macOS 同一处侥幸没崩、照常红在期望断言上。
             #   被信号杀死同样是变异体被拦住，照实标出，不当「红在别处」
@@ -115,8 +142,9 @@ def main():
             raise SystemExit('%s：红在别处，期望含 %r\n%s' % (name, want, '\n'.join(reds[:8])))
         print('  %s：已拦住（红在「%s」）' % (name, want), flush=True)
 
+    run_generation_mutation(base_alias, base_buf)
     print('【负对照结束】', flush=True)
-    print('PASS: 每笔 resolve 地址 / 序号备忘共 %d 个变异体全部被单测拦住' % len(MUTANTS))
+    print('PASS: 每笔 resolve 地址 / 序号备忘共 %d 个变异体全部被单测拦住' % (len(MUTANTS) + 1))
 
 
 main()

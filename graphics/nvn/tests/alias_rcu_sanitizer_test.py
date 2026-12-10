@@ -17,14 +17,14 @@ TEST = Path(__file__).with_name("t_alias_rcu.c")
 MUTATION = "if (old) { old->next = g_alias_deferred; g_alias_deferred = old; }"
 
 
-def build(out, includes, sanitizer=None):
+def build(out, includes, sanitizer=None, extra_flags=()):
     cc = shlex.split(os.environ.get("CC", "cc"))
     link = (["-Wl,-dead_strip", "-Wl,-exported_symbol,_main"]
             if sys.platform == "darwin" else ["-Wl,--gc-sections"])
     san = ["-fsanitize=" + sanitizer, "-fno-omit-frame-pointer"] if sanitizer else []
     cmd = [*cc, "-std=c11", "-D_DEFAULT_SOURCE", "-DS2A_TEST_ALIAS_RCU",
            "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-pthread",
-           "-ffunction-sections", "-fdata-sections", *san,
+           "-ffunction-sections", "-fdata-sections", *san, *extra_flags,
            *("-I" + str(p) for p in includes), *link, "-o", str(out), str(TEST)]
     subprocess.run(cmd, check=True, cwd=ROOT)
 
