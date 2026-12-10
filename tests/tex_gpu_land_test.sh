@@ -66,7 +66,7 @@ MUT = [('不登记', RES, 'gland_note(t, x, !x->gpu_written);', '(void)0;'),
        ('GPU 再写不清作废位图', RES, '        memset(s->inv, 0, (size_t)(s->npg + 63) / 64 * sizeof *s->inv); s->ninv = 0;', ''),   # 同步自 S2Harmony
        ('有作废块的项 GPU 再写仍直接返回（镜像不看作废块）', RES, 's->x->gl = st == GL_CAND && !s->ninv ? GL_CAND : GL_STAGING;', 's->x->gl = st == GL_CAND ? GL_CAND : GL_STAGING;'),   # 同步自 S2Harmony
        ('推迟时存储传过也整笔不画（改前：返回空，调用方按 texture_slot_unresolved 跳笔）', RES, 'if (ur == -2) { x->check_dirty = 1; x->up_sub = up_sub0; if (!x->uploaded && !x->ever_uploaded) return deferred_first_use(t, c, plain); }', 'if (ur == -2) { x->check_dirty = 1; x->up_sub = up_sub0; return deferred_first_use(t, c, plain); }'),   # 同步自 S2Harmony
-       ('没传过的存储被推迟不同步落回（改前：照旧推迟、首用整笔 / 整个通道丢）', RES, '    if (!g_gland_in_sync && gland_sync(t)) {', '    if (0) {'),   # 同步自 S2Harmony
+       ('没传过的存储被推迟不同步落回（改前：照旧推迟、首用整笔 / 整个通道丢）', RES, '    if (!g_rtls.gland_in_sync && gland_sync(t)) {', '    if (0) {'),   # 同步自 S2Harmony
        ('本次提交里刚写的也同步落回（拷贝排在写之前，落回旧内容）', RES, '        if (s->wsub > cur) { g_gland_sync_fail++; return 0; }   // 本次提交里写的', ''),   # 同步自 S2Harmony
        ('同步落回放锁期间登记被改仍用放锁前的快照（旧贴图的视图记进新登记）', RES, 'if (!r || !r->ok || r->t.serial != t.serial || r->has_v != has_v || (has_v && memcmp(&r->v, &v, sizeof v))) {', 'if (0) {'),   # 同步自 S2Harmony
        ('登记被改时静默跳过（不计未接、不打原因）', RES, 'if (nvn_unimpl("gpu", "treg_changed_during_resolve", NULL) <= 8) {', 'if (0) {'),   # 同步自 S2Harmony
