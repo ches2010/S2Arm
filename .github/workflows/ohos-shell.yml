@@ -1,0 +1,95 @@
+name: ohos-shell
+
+# 产出：鸿蒙外壳未签名 HAP（只有壳：无引擎、无游戏、无签名材料）。
+# 装到真机需要你用自己的证书重签（见 outputs/ohos/scripts/sign-install.ps1 / .sh，或仓库 README）。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'ohos/app/**'
+      - 'ohos/tools/build_shell.py'
+      - '.github/workflows/ohos-shell.yml'
+      - '.github/scripts/ci-setup-ohos-sdk.sh'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ohos-shell-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shell:
+    name: 未签名 HAP（仅外壳）
+    # Linux SDK（windows_linux-public 包）内部结构未在本机实测，脚本会从 tar 清单自动探测；
+    # 若它结构不同并报错（日志会指明），把下一行换成 macos-14 即可——脚本自动改用 MAC 包
+    # （那份的结构由上游 setup.sh 日常验证），其余步骤不变。
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 短 SHA（产物命名用）
+        run: echo "SHORT_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'   # DevEco 6 自带 node 24.x；hvigor 6.26.20 与之配套
+
+      - name: 宿主工具
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build unzip
+
+      - name: 缓存 SDK 包与 hvigor
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/s2arm-ohos-emu/dl
+            ~/.cache/s2arm-ohos-emu/hvigor
+          key: ohos-sdk-${{ runner.os }}-26.0.0-hvigor-6.26.20-v1
+
+      - name: 精装 SDK（无模拟器）
+        run: bash .github/scripts/ci-setup-ohos-sdk.sh
+
+      - name: 构建未签名 HAP
+        run: |
+          set -euo pipefail
+          python3 ohos/tools/build_shell.py --public-sdk --out build/shell
+          test -f build/shell/result.json
+          cat build/shell/result.json
+
+      - name: 收集产物
+        run: |
+          set -euo pipefail
+          hap=$(python3 -c 'import json;print(json.load(open("build/shell/result.json"))["hap"])')
+          [ -f "$hap" ]
+          mkdir -p dist
+          cp "$hap" dist/s2arm-ohos-shell-unsigned.hap
+          cp build/shell/result.json dist/
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: s2arm-ohos-shell-unsigned-${{ env.SHORT_SHA }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: 失败时带走构建日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shell-build-logs-${{ env.SHORT_SHA }}
+          path: |
+            build/shell/*.log
+            build/shell/result.json
+          if-no-files-found: warn
