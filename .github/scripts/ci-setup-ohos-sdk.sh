@@ -3,6 +3,11 @@
 # CI 专用精简版 S2Arm ohos/tools/emu/setup.sh：只装 SDK 组件 + 固定版 hvigor，不装模拟器镜像、不需要 qemu。
 # 产物目录结构与 setup.sh 相同，供 ohos/tools/build_shell.py --public-sdk 直接使用。
 # 缺什么就停在哪一步，报清原因；不做兜底、不猜。
+#
+# 布局备注（2026-12-11 真实 CI 验证）：
+#   windows_linux 包（Linux runner 用）内层是 ohos-sdk/{linux,windows,ohos}/*.zip——
+#   我们只取 linux/ 那套（OpenHarmony 变体）；ohos/ 是 HarmonyOS 变体，windows/ 用不上。
+#   MAC 包（macos-14 用）内层是 sdk/packages/ohos-sdk/darwin/*.zip。两种布局都认。
 set -euo pipefail
 
 die() { printf '[ci-setup] %s\n' "$*" >&2; exit 1; }
@@ -66,25 +71,39 @@ if [ "${#missing[@]}" -gt 0 ]; then
   log "从 SDK 包提取组件：${missing[*]}"
   list="$OHOS_EMU_HOME/dl/$(basename "$URL").list.txt"
   tar -tzf "$archive" > "$list"
-  # 从清单探测组件目录名（预想 linux / darwin；名字不同也能走通）
-  os_dir=$(awk -F/ -v want="$WANT_OS_DIR" '
-    /^sdk\/packages\/ohos-sdk\/[^/]+\/[^/]+\.zip$/ { d[$4]=1 }
+  # 组件目录名取倒数第二段：同时兼容 ohos-sdk/<os>/*.zip 与 sdk/packages/ohos-sdk/<os>/*.zip。
+  # 注意不要在 awk 正则字符类里写裸 /（mawk/busybox awk 直接报错），用 split 取段。
+  os_dir=$(awk -v want="$WANT_OS_DIR" '
+    {
+      n = split($0, p, "/")
+      if (n >= 3 && p[n-2] == "ohos-sdk" && p[n] ~ /\.zip$/) d[p[n-1]] = 1
+    }
     END { if (want in d) print want; else for (k in d) print k }' "$list" | head -1)
-  [ -n "$os_dir" ] || { head -20 "$list" >&2; die 'SDK 包里没有 sdk/packages/ohos-sdk/<os>/*.zip 结构；把上面前 20 行贴出来，并把 runs-on 换成 macos-14 重试'; }
+  [ -n "$os_dir" ] || { head -20 "$list" >&2; die 'SDK 包里既没有 ohos-sdk/<os>/*.zip 也没有 sdk/packages/ohos-sdk/<os>/*.zip 结构；把上面前 20 行贴出来人工核对'; }
   log "组件目录：$os_dir"
   tmp=$(mktemp -d "${OHOS_EMU_HOME}/sdk-unpack.XXXXXX")
   trap 'rm -rf "$tmp"' EXIT
   picks=()
   for c in "${missing[@]}"; do
-    mapfile -t zips < <(grep -E "^sdk/packages/ohos-sdk/$os_dir/$c-[^/]+\.zip$" "$list" || true)
+    mapfile -t zips < <(grep -E "^(sdk/packages/)?ohos-sdk/$os_dir/$c-[^/]+\.zip$" "$list" || true)
     [ "${#zips[@]}" -gt 0 ] || die "清单里没有组件 $c 的 zip（目录 $os_dir）"
     picks+=("${zips[@]}")
   done
   tar -xzf "$archive" -C "$tmp" "${picks[@]}"
-  for z in "$tmp"/sdk/packages/ohos-sdk/"$os_dir"/*.zip; do
+  for z in "$tmp"/ohos-sdk/"$os_dir"/*.zip "$tmp"/sdk/packages/ohos-sdk/"$os_dir"/*.zip; do
+    [ -f "$z" ] || continue
     unzip -oq "$z" -d "$SDK_DIR"
   done
 fi
+# 组件 zip 若解出带版本号的目录名（如 ets-26.0.0.38-Beta），归位成规范名
+for c in ets js native previewer toolchains; do
+  [ -f "$SDK_DIR/$c/oh-uni-package.json" ] && continue
+  cand=$(find "$SDK_DIR" -maxdepth 1 -type d -name "$c-*" | head -1)
+  if [ -n "$cand" ] && [ -f "$cand/oh-uni-package.json" ]; then
+    mv "$cand" "$SDK_DIR/$c"
+    log "组件 $c 从版本号目录归位：$(basename "$cand") -> $c"
+  fi
+done
 for c in ets js native previewer toolchains; do
   [ -f "$SDK_DIR/$c/oh-uni-package.json" ] || die "缺组件 $c/oh-uni-package.json：解包不完整，删缓存后重跑"
 done
