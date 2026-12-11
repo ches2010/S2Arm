@@ -820,8 +820,8 @@ void main() {{
             ('drop-separate-fast-identity', 'MIX(sep_fact_sig(0));',
              '(void)rp_S.tex[0][128];', 1, 'separate texture rebind invalidates fast identity'),
             # 计算程序快路：摘要里每一项各去掉一次，对应的负对照用例必须变红；快路本身关掉，「换地址仍复用」那条必须变红。
-            ('cs-fast-path-disabled', 'struct last_ent *le = fast ? last_find(key, pc.session, pc.generation) : NULL;',
-             'struct last_ent *le = (fast && 0) ? last_find(key, pc.session, pc.generation) : NULL;', 1,
+            ('cs-fast-path-disabled', 'const struct rp_prog *hit = fast ? last_find(key, pc.session, pc.generation, bad_gen) : NULL;',
+             'const struct rp_prog *hit = (fast && 0) ? last_find(key, pc.session, pc.generation, bad_gen) : NULL;', 1,
              'CS new addresses and same-fact handles reuse the program without a request'),
             ('cs-epoch-omitted', 'MIX(0xC5C5C5C5C5C5C5C5ull); MIX(s2a_source_epoch());',
              'MIX(0xC5C5C5C5C5C5C5C5ull); (void)s2a_source_epoch();', 1, 'CS source poison advances the epoch'),
@@ -841,8 +841,8 @@ void main() {{
             # 存项时不分配（表永远建不起来），所有访问都落空，同一条必须变红。
             ('last-table-512', 'enum { LAST_BITS = 12,', 'enum { LAST_BITS = 9,', 1, 'coexist in the fast table'),
             ('last-table-kept', 'free(g_last_tab); g_last_tab = NULL;', '(void)g_last_tab;', 1, 'released at session retirement'),
-            ('last-table-never-built', 'if (!g_last_tab && !(g_last_tab = calloc(1, sizeof *g_last_tab))) return;',
-             'if (!g_last_tab) return;', 1, 'coexist in the fast table'),
+            ('last-table-never-built', 'if (posix_memalign(&p, 64, sizeof *t)) return;',
+             'if (1 || posix_memalign(&p, 64, sizeof *t)) return;', 1, 'coexist in the fast table'),
             # 结果合并（#1355）前台路径：每一道判据撤一次，对应的用例必须变红
             ('alias-fg-disabled', '    if (alias_on()) {\n        int a_adopted = 0;', '    if (0 && alias_on()) {\n        int a_adopted = 0;', 1,
              'same result -> same program object'),

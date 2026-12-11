@@ -2876,32 +2876,88 @@ static int stage_nst(uint32_t mask) { return mask == 32u ? 1 : s2a_direct_graphi
 // 只会把有用的项挤掉（同一份输入再进来时由 g_progs 里的失败项挡掉重复编译）。只在提交线程上用。
 // 为什么是 4096 桶（#1146）：一帧里不同的摘要有几百个，散进 512 个桶总有几个桶落进 ≥ 5 个键；4 路装不下 5 个键，
 // 而一帧里又周期性地依次访问它们，轮转替换遇上周期访问就是这几个键每次都落空（真机世界场景稳态每窗仍有十来次，每次走一遍慢路径）。
-// 桶数加到 4096，同一批键散得开；每笔仍只摸一个桶（4 路 × 32 字节 = 2 条缓存行）。
-// 表在会话里第一次存项时按需分配（约 516 KB），rp_shader_reset 释放：不跑游戏的进程不背这一块。分配不到就不缓存，
+// 桶数加到 4096，同一批键散得开。最近命中的键先查表头，其余键只读一个 64 字节桶。
+// 表在会话里第一次存项时按需分配（约 260 KiB），rp_shader_reset 释放：不跑游戏的进程不背这一块。分配不到就不缓存，
 // 每笔走慢路径，答案不变。
 enum { LAST_BITS = 12, LAST_BUCKETS = 1 << LAST_BITS, LAST_WAYS = 4 };
-struct last_ent { uint64_t key, session, generation; const struct rp_prog *prog; };
-static struct last_tab { struct last_ent e[LAST_BUCKETS][LAST_WAYS]; uint8_t next[LAST_BUCKETS]; } *g_last_tab;
-static struct last_ent *last_find(uint64_t key, uint64_t session, uint64_t generation) {
-    if (!g_last_tab) return NULL;
-    struct last_ent *b = g_last_tab->e[(key ^ (key >> 32)) & (LAST_BUCKETS - 1)];
-    for (int i = 0; i < LAST_WAYS; i++)
-        if (b[i].prog && b[i].key == key && b[i].session == session && b[i].generation == generation) return &b[i];
+struct last_ent { uint64_t key; const struct rp_prog *prog; };
+static struct last_tab {
+    uint64_t session, generation, lib_bad_gen;
+    uint64_t hot_key;
+    const struct rp_prog *hot_prog;
+    _Alignas(64) struct last_ent e[LAST_BUCKETS][LAST_WAYS];
+    uint8_t next[LAST_BUCKETS];
+} *g_last_tab;
+_Static_assert(sizeof(struct last_ent) == 16, "last table entry");
+_Static_assert(sizeof(((struct last_tab *)0)->e[0]) == 64 &&
+               offsetof(struct last_tab, e) == 64, "last table bucket alignment");
+
+static const struct rp_prog g_prog_failed_mark;
+// lib_entry_retire 发布拒收标记。快表只借用程序，代号变化时整表失效。
+static _Atomic uint64_t g_lib_bad_gen;
+
+static __attribute__((noinline, cold)) const struct rp_prog *last_tab_reset(
+        struct last_tab *t, uint64_t session, uint64_t generation, uint64_t bad_gen) {
+    memset(t->e, 0, sizeof t->e);
+    memset(t->next, 0, sizeof t->next);
+    t->hot_prog = NULL;
+    t->session = session;
+    t->generation = generation;
+    t->lib_bad_gen = bad_gen;
     return NULL;
 }
-static void last_put(uint64_t key, uint64_t session, uint64_t generation, const struct rp_prog *prog) {
-    if (!g_last_tab && !(g_last_tab = calloc(1, sizeof *g_last_tab))) return;
+
+static const struct rp_prog *last_find(uint64_t key, uint64_t session, uint64_t generation, uint64_t bad_gen) {
     struct last_tab *t = g_last_tab;
+    if (!t) return NULL;
+    if (t->session != session || t->generation != generation || t->lib_bad_gen != bad_gen)
+        return last_tab_reset(t, session, generation, bad_gen);
+    if (t->hot_prog && t->hot_key == key) return t->hot_prog;
+    struct last_ent *b = t->e[(key ^ (key >> 32)) & (LAST_BUCKETS - 1)];
+    for (int i = 0; i < LAST_WAYS; i++) {
+        if (b[i].prog && b[i].key == key) {
+            t->hot_key = key;
+            t->hot_prog = b[i].prog;
+            return t->hot_prog;
+        }
+    }
+    return NULL;
+}
+
+static void last_put(uint64_t key, uint64_t session, uint64_t generation, uint64_t bad_gen0,
+                     const struct rp_prog *prog) {
+    if (prog && prog != &g_prog_failed_mark) {
+        // 与退役写入用同一把锁。命中路径只检查代号，无需读程序或取锁。
+        pthread_mutex_lock(&g_progs_mu);
+        const int bad = prog->lib_bad;
+        pthread_mutex_unlock(&g_progs_mu);
+        if (bad) return;
+    }
+    if (atomic_load_explicit(&g_lib_bad_gen, memory_order_acquire) != bad_gen0) return;
+    struct last_tab *t = g_last_tab;
+    if (!t) {
+        void *p;
+        if (posix_memalign(&p, 64, sizeof *t)) return;
+        t = p;
+        memset(t, 0, sizeof *t);
+        t->session = session;
+        t->generation = generation;
+        t->lib_bad_gen = bad_gen0;
+        g_last_tab = t;
+    } else if (t->session != session || t->generation != generation || t->lib_bad_gen != bad_gen0) {
+        last_tab_reset(t, session, generation, bad_gen0);
+    }
     const unsigned b = (unsigned)((key ^ (key >> 32)) & (LAST_BUCKETS - 1)), w = t->next[b];
     t->next[b] = (uint8_t)((w + 1) & (LAST_WAYS - 1));
-    t->e[b][w] = (struct last_ent){key, session, generation, prog};
+    t->e[b][w] = (struct last_ent){key, prog};
+    t->hot_key = key;
+    t->hot_prog = prog;
 }
 // 失败也走快路：同一摘要 = 同一编译请求 = 同一身份（成功那条快路靠的就是这一点），而身份的失败项一经发布就不再被替换
 //   （progs_publish 先到先得；只有出库拒收 lib_bad 例外，失败项不是出库件）。所以慢路判定「这份身份是已发布的失败项、
 //   且这次没学到新的常量缓冲坐标」之后，把这个标记存进快表：之后同摘要的每笔直接取不到，不再每笔重做事实收集、身份编码、
 //   SHA-256 和查表。学到坐标会进摘要（ubo_fact_sig）、换键，不撞这个标记。
 //   起因：真机进 3D 后一批程序因池表被拒编，之后每笔都走一遍慢路才发现是失败项。
-static const struct rp_prog g_prog_failed_mark;
 static int g_failed_perm;   // 慢路最近一次返回 -1 是不是「已发布的失败项、不会再变」（提交线程独占；慢路入口清零）
 // 快路读数（平台件读不到回放核心的 rp_perf）：开关 nvk_shader_cache_log=1 时每 4096 次取程序打一行，真机 A/B 看命中率
 // 与两条路的平均耗时。计时只在开关打开时做（此时那点 clock_gettime 相对 3.5µs 可忽略）。
@@ -2942,8 +2998,12 @@ uint64_t nvk_shader_gfx_fast_hits(void) { return g_cache_hits; }   // 读数出�
 // 快表的单测出口：键由测试自己造（用来钉「同一旧桶里的 5 个键能不能共存」），session / generation 固定为 1；allocated 说明表现在有没有分配
 // （会话外 / 收尾后应当没有）。
 int nvk_shader_last_allocated(void) { return g_last_tab != NULL; }
-void nvk_shader_last_test_put(uint64_t key, const struct rp_prog *prog) { last_put(key, 1, 1, prog); }
-const struct rp_prog *nvk_shader_last_test_find(uint64_t key) { const struct last_ent *e = last_find(key, 1, 1); return e ? e->prog : NULL; }
+void nvk_shader_last_test_put(uint64_t key, const struct rp_prog *prog) {
+    last_put(key, 1, 1, atomic_load_explicit(&g_lib_bad_gen, memory_order_acquire), prog);
+}
+const struct rp_prog *nvk_shader_last_test_find(uint64_t key) {
+    return last_find(key, 1, 1, atomic_load_explicit(&g_lib_bad_gen, memory_order_acquire));
+}
 void nvk_shader_last_test_drop(void) { struct last_tab *t = g_last_tab; g_last_tab = NULL; free(t); }   // 单测：丢掉快表，让下一次取程序走慢路（量身份计算本身）
 // 阶段键一律经核心导出接口取（rp_shader_stage_key）：没绑定 / 键缺失给全 0，不读可能过期的核心内部分量。
 static const uint8_t *stage_key(unsigned st) {
@@ -3132,25 +3192,25 @@ static int shader_resolve_graphics(const struct rp_shader_req *q, const struct r
     uint64_t group = idg_on() ? input_sig(q, &pc, stages, 0) : 0;   // 身份粒度诊断：同一份着色器的分组键
     static int check = -1; if (check < 0) check = nvn_plat_flag("nvk_resolve_check", 0);
     g_cache_calls++;
-    struct last_ent *le = last_find(key, pc.session, pc.generation);
-    if (le && le->prog->lib_bad) le = NULL;   // 绑定核对拒收的出库版：快路不落命中，走慢路取现编
-    if (le && le->prog == &g_prog_failed_mark) {   // 已知失败项：本笔取不到（与慢路命中失败项同义）
+    const uint64_t bad_gen = atomic_load_explicit(&g_lib_bad_gen, memory_order_acquire);
+    const struct rp_prog *hit = last_find(key, pc.session, pc.generation, bad_gen);
+    if (hit == &g_prog_failed_mark) {   // 已知失败项：本笔取不到（与慢路命中失败项同义）
         *out = NULL;
         if (check) { const struct rp_prog *chk = NULL; if (!resolve_slow(q, &chk, &pc, stages, nst, 0)) red1("resolve_fast_path_mismatch", "快路径记的失败项，慢路径取到了程序"); }
         g_cache_hits++;
         if (g_cache_log) { g_cache_hit_ns += now_ns() - t0; if (!(g_cache_calls & 4095)) cache_log(); }
         return -1;
     }
-    if (le) {
-        *out = le->prog;   // 快路径不记 draw_hits：同一份程序会被画几千笔，计数口径是「份数」不是「笔数」
-        if (check) { const struct rp_prog *chk = NULL; int rc = resolve_slow(q, &chk, &pc, stages, nst, 0); if (rc || chk != le->prog) red1("resolve_fast_path_mismatch", "快路径给的程序与慢路径不一致"); }
+    if (hit) {
+        *out = hit;   // 快路径不记 draw_hits：同一份程序会被画几千笔，计数口径是「份数」不是「笔数」
+        if (check) { const struct rp_prog *chk = NULL; int rc = resolve_slow(q, &chk, &pc, stages, nst, 0); if (rc || chk != hit) red1("resolve_fast_path_mismatch", "快路径给的程序与慢路径不一致"); }
         g_cache_hits++;
         if (g_cache_log) { g_cache_hit_ns += now_ns() - t0; if (!(g_cache_calls & 4095)) cache_log(); }
         return 0;
     }
     int rc = resolve_slow(q, out, &pc, stages, nst, group);
-    if (!rc) last_put(key, pc.session, pc.generation, *out);
-    else if (g_failed_perm) last_put(key, pc.session, pc.generation, &g_prog_failed_mark);
+    if (!rc) last_put(key, pc.session, pc.generation, bad_gen, *out);
+    else if (g_failed_perm) last_put(key, pc.session, pc.generation, bad_gen, &g_prog_failed_mark);
     g_cache_misses++;
     if (g_cache_log) { g_cache_miss_ns += now_ns() - t0; if (!(g_cache_calls & 4095)) cache_log(); }
     return rc;
@@ -3439,6 +3499,7 @@ static int resolve_candidate(const struct rp_shader_req *q, const struct rp_prog
 static void lib_entry_retire(const struct rp_prog *p) {
     pthread_mutex_lock(&g_progs_mu);
     ((struct rp_prog *)p)->lib_bad = 1;
+    atomic_fetch_add_explicit(&g_lib_bad_gen, 1, memory_order_release);
     pthread_mutex_unlock(&g_progs_mu);
 }
 
@@ -3603,25 +3664,25 @@ static int shader_resolve_compute(const struct rp_prog **out) {   // 快路在�
     const uint64_t key = compute_input_sig(&pc);
     static int check = -1, fast = -1;   // 两个调试开关只读一次（平台开关在进程内不变）：nvk_resolve_check 命中时再走慢路对账；nvk_cs_fast=0 关掉快路（真机 A/B 的「对照臂」，缺省开）
     if (check < 0) { check = nvn_plat_flag("nvk_resolve_check", 0); fast = nvn_plat_flag("nvk_cs_fast", 1) != 0; }
-    struct last_ent *le = fast ? last_find(key, pc.session, pc.generation) : NULL;
-    if (le && le->prog->lib_bad) le = NULL;   // 绑定核对拒收的出库版：快路不落命中，走慢路取现编
-    if (le && le->prog == &g_prog_failed_mark) {   // 已知失败项：本次取不到（与慢路命中失败项同义）
+    const uint64_t bad_gen = fast ? atomic_load_explicit(&g_lib_bad_gen, memory_order_acquire) : 0;
+    const struct rp_prog *hit = fast ? last_find(key, pc.session, pc.generation, bad_gen) : NULL;
+    if (hit == &g_prog_failed_mark) {   // 已知失败项：本次取不到（与慢路命中失败项同义）
         if (check) { const struct rp_prog *chk = NULL; if (!resolve_compute_slow(&chk, &pc)) red1("resolve_fast_path_mismatch", "快路径记的失败项，慢路径取到了程序"); }
         g_cs_hits++;
         if (logging) { g_cs_hit_ns += now_ns() - t0; if (!((g_cs_hits + g_cs_misses) & 255)) cs_cache_log(); }
         return -1;
     }
-    if (le) {   // 不清任何状态：调用方只用 *out
-        *out = le->prog;
+    if (hit) {   // 不清任何状态：调用方只用 *out
+        *out = hit;
         compute_warm_note(*out, &pc, NULL, 0);
-        if (check) { const struct rp_prog *chk = NULL; int rc = resolve_compute_slow(&chk, &pc); if (rc || chk != le->prog) red1("resolve_fast_path_mismatch", "快路径给的程序与慢路径不一致"); }
+        if (check) { const struct rp_prog *chk = NULL; int rc = resolve_compute_slow(&chk, &pc); if (rc || chk != hit) red1("resolve_fast_path_mismatch", "快路径给的程序与慢路径不一致"); }
         g_cs_hits++;
         if (logging) { g_cs_hit_ns += now_ns() - t0; if (!((g_cs_hits + g_cs_misses) & 255)) cs_cache_log(); }
         return 0;
     }
     int rc = resolve_compute_slow(out, &pc);
-    if (!rc && fast) last_put(key, pc.session, pc.generation, *out);
-    else if (rc && fast && g_failed_perm) last_put(key, pc.session, pc.generation, &g_prog_failed_mark);
+    if (!rc && fast) last_put(key, pc.session, pc.generation, bad_gen, *out);
+    else if (rc && fast && g_failed_perm) last_put(key, pc.session, pc.generation, bad_gen, &g_prog_failed_mark);
     if (!rc && *out) compute_warm_note(*out, &pc, g_cs_input, g_cs_input_len);
     g_cs_misses++;
     if (logging) { g_cs_miss_ns += now_ns() - t0; if (!((g_cs_hits + g_cs_misses) & 255)) cs_cache_log(); }
