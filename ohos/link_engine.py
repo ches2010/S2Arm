@@ -14,6 +14,7 @@ parser.add_argument('--audio',type=Path,required=True)
 parser.add_argument('--opus',type=Path,required=True)
 parser.add_argument('--vpx',type=Path,required=True)
 parser.add_argument('--dav1d',type=Path)
+parser.add_argument('--rewriter',type=Path,action='append',help='libs2a_rewriter.a / capstone archive: runtime NRO rewriter, same whole-archive link as the android game library')
 parser.add_argument('--aot-link-inputs',type=Path,required=True)
 parser.add_argument('--direct',type=Path,help='libs2arm_ohos_direct.a: shared NVN frontend + Vulkan direct backend; routing still follows the per-session graphics selection')
 args=parser.parse_args()
@@ -49,6 +50,7 @@ sections=out/'sections.ld';sections.write_text('OVERWRITE_SECTIONS { __modules :
 archives=[str(p.resolve()) for p in (args.native,args.audio,args.opus,args.vpx)]
 if args.dav1d: archives.append(str(args.dav1d.resolve()))
 if args.direct: archives.append(str(args.direct.resolve()))
+if args.rewriter: archives.extend(str(p.resolve()) for p in args.rewriter)
 for p in archives:
     if not Path(p).is_file(): raise SystemExit('Missing real native input: '+p)
 args=base+['-fuse-ld=lld','-shared','-o',str(out/'libS2AEngine.so'),str(aot_object)]+objects+[
