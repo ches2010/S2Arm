@@ -33,6 +33,11 @@ set_target_properties(s2arm_ohos_native PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # HostApi/input/WSI lease and s2a_android_services_* are real integration inputs.
 # The final shared library links each exactly once, with --no-undefined.
 target_link_libraries(s2arm_ohos_native PUBLIC dl)
+# 运行时现场改写 NRO（android/native/nro_rewrite.c 在共享源清单里）：与安卓同一份
+# s2a_android_link_rewriter（runtime/rewriter + 钉版 Capstone/LZ4），补齐 rewriter.h /
+# S2A_REWRITER_ID 与改写符号。静态库不折叠改写器对象；最终链接由 ohos/link_engine.py
+# --rewriter 显式带上（同安卓 APK 游戏库口径）。
+s2a_android_link_rewriter(s2arm_ohos_native)
 
 # Direct mode: shared NVN frontend (graphics/nvn) + the S2Arm Vulkan backend shared with Android
 # (android/native/{direct,nvn}). Only the window/log seams differ (compat_android/,
