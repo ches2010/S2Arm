@@ -85,6 +85,15 @@ if(S2A_OHOS_DIRECT)
         "${CMAKE_CURRENT_BINARY_DIR}/nvn_names_android.c"
         ${A}/nvn/vk_engine_host_shim.c ${A}/nvn/shader_survey.c)
     add_library(s2arm_ohos_direct STATIC ${S2A_OHOS_DIRECT_BACKEND} ${S2A_OHOS_DIRECT_FRONTEND})
+    # s2a_sha256.c（nvk 清单经 ../runtime/src 带入直连后端）：vsha256* 内建在 OHOS SDK
+    # Clang15 的 arm_neon.h 里仍按 __ARM_FEATURE_SHA2 预处理宏声明——安卓 NDK 的新 clang
+    # 已改为按调用点诊断，同一份文件安卓不加 march 就能过。只给这一个 TU 开 +sha2 让声明
+    # 可见；运行时仍由 cpu_has_sha2()（getauxval HWCAP_SHA2）回退软实现，基线 CPU 不执行
+    # 这些指令；文件里的 per-function target("sha2") 属性保留（上游设计如此）。
+    set_source_files_properties(
+        "${S2A_ROOT}/runtime/src/s2a_sha256.c"
+        "${S2A_ROOT}/android/../runtime/src/s2a_sha256.c"
+        PROPERTIES COMPILE_OPTIONS "-march=armv8-a+sha2")
     # Optional Huawei SDK headers; XEngine is loaded only for an explicitly enabled session.
     set(S2A_HMS_INCLUDE "${CMAKE_SYSROOT}/../../../hms/native/sysroot/usr/include")
     if(EXISTS "${S2A_HMS_INCLUDE}/xengine/xeg_vulkan_spatial_upscale.h")
