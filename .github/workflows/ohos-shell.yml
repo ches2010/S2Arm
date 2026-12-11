@@ -23,9 +23,8 @@ concurrency:
 jobs:
   shell:
     name: 未签名 HAP（仅外壳）
-    # Linux SDK（windows_linux-public 包）内部结构未在本机实测，脚本会从 tar 清单自动探测；
-    # 若它结构不同并报错（日志会指明），把下一行换成 macos-14 即可——脚本自动改用 MAC 包
-    # （那份的结构由上游 setup.sh 日常验证），其余步骤不变。
+    # Linux SDK 布局已于 2026-12-11 首跑验证（内层 ohos-sdk/linux/*.zip）；脚本同时兼容
+    # MAC 包的 sdk/packages/ohos-sdk/darwin/*.zip，需要时可把下一行换成 macos-14。
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
