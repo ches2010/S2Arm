@@ -115,8 +115,8 @@ static void vma_report_start(void);
 const s2a_layout *s2a_layout_get(void) { return &L; }
 // 窗口里一段第一次放开成可读写之前调（vawin.c s2a_guest_commit）：客体内存文件后备溢出模式按块定后备（预算内匿名、超出的块换文件）。
 //   只登记匿名占位 → 读写的放开点；vm_remap 别名盖上去的（alias_map、MapMemory 对齐路径、MapSharedMemory）不调——那段的页是源的，不占这边的后备。
-//   不进 native.h（出包抽取阶段的键）；安卓窗口另有实现（vawin_android.inc），不调
-#ifndef __ANDROID__
+//   不进 native.h（出包抽取阶段的键）；安卓/鸿蒙窗口另有实现（vawin_android.inc），不调
+#if !defined(__ANDROID__) && !defined(__OHOS__)
 void s2a_guest_commit(uint64_t a, uint64_t n);
 #define GUEST_COMMIT(a, n) s2a_guest_commit((uint64_t)(a), (uint64_t)(n))
 #else
@@ -375,7 +375,7 @@ static uint64_t g_test_host_avail;
 void s2a_mem_test_host_avail(uint64_t v) { g_test_host_avail = v; g_pool_grown = 0; }
 void s2a_mem_test_headroom_div(uint64_t d) { g_pool_headroom_div = d ? d : 8; }
 static uint64_t host_avail(void) { return g_test_host_avail; }
-#elif defined(__ANDROID__)
+#elif defined(__ANDROID__) || defined(__OHOS__)
 static uint64_t host_avail(void) { long n = sysconf(_SC_AVPHYS_PAGES), pg = sysconf(_SC_PAGESIZE); return n > 0 && pg > 0 ? (uint64_t)n * (uint64_t)pg : 0; }
 #else
 uint64_t s2a_host_mem_avail(void);   // 苹果平台实现 runtime/src/hostmem_apple.c（iPhone：离系统给本 App 的上限还剩多少；Mac：空闲 + 可回收页）
