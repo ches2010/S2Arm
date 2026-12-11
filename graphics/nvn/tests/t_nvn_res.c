@@ -37,8 +37,9 @@ static int res_flags_off(void) {
     if (v < 0 || !(++k & 255)) { const char *e = getenv("T_NVN_RES_FLAGS_OFF"); v = e && *e && *e != '0'; }
     return v;
 }
-static int g_bc_byte_equal;
+static int g_bc_byte_equal, g_bc1_cold_off;
 int nvn_plat_flag(const char *name, int dflt) {
+    if (!strcmp(name, "nvk_bc1_create_snap") && g_bc1_cold_off) return 0;
     if (!strcmp(name, "nvk_tex_byte_equal")) return g_bc_byte_equal < 0 ? dflt : g_bc_byte_equal;
     if (res_flags_off() && (!strcmp(name, "nvk_bind_fast") || !strcmp(name, "nvk_drv_memo") || !strcmp(name, "nvk_tex_epoch"))) return 0;
     return fixture_plat_flag(name, dflt);
@@ -269,6 +270,7 @@ static void t_res_tex_unarmed(void) {
 // 每笔 resolve 的地址换算 / 序号查存储备忘（C 波方案 2）：
 //   别名：64 格直接映射，键 = 地址 + 长度 + 别名表代际 + 发布副本指针；同笔第二次命中、换长度 miss、换物理段 miss、池销毁 miss。
 //   序号：64 格直接映射，键 = 序号 + g_ser_gen；同序号第二次命中、删除后同序号重建 miss。
+extern void (*rp_alias_pub_hook)(void);
 static int g_memo_window_probe = -1;
 static void memo_pub_window(void) {   // alias_pub 换了副本、还没推进代际的那一刻（持 g_bmu，只许读原子量与线程局部的备忘）
     g_memo_window_probe = rp_alias_memo_probe(0x7100000000ull + 0x100, 0x40);
@@ -276,7 +278,6 @@ static void memo_pub_window(void) {   // alias_pub 换了副本、还没推进�
 static void t_res_resolve_memos(void) {
     extern void rp_buf_reset(void);
     extern int rp_buf_alias_set(uint64_t, uint64_t, uint64_t);
-    extern void (*rp_alias_pub_hook)(void);
     rp_buf_reset();
     res_fresh();
     static _Alignas(4096) uint8_t amem[0x10000];
@@ -1190,6 +1191,116 @@ static void t_res_bc1_plain_retry(void) {
     g_caps_extra &= ~(NVN_GPU_CAP_BC1_SNAPSHOT | NVN_GPU_CAP_GPU_DESWIZZLE);
 }
 
+static unsigned g_cold_calls;
+static int g_cold_oom, g_cold_expect_tracked;
+int nvn_gpu_tex_create_bc1_snapshot(nvn_gpu_cmd c, const nvn_gpu_tex_desc *d, const void *src, uint64_t len,
+                                    uint64_t serial, nvn_gpu_tex *out, uint64_t *plain_bytes, nvn_gpu_err *err) {
+    *out = NULL;
+    *plain_bytes = 0;
+    g_cold_calls++;
+    CHECK(c == &g_fake_pre && serial == 9390);
+    if (g_cold_expect_tracked) CHECK(g_prot_n > 0 && g_prot_addr == src);
+    if (g_cold_oom) {
+        g_cold_oom = 0;
+        err->rc.code = NVN_GPU_E_OOM;
+        snprintf(err->why, sizeof err->why, "fixture BC1 cold OOM");
+        return -1;
+    }
+    nvn_texlayout layout;
+    nvn_tex_layout(&d->d, &layout);
+    uint32_t words[2];
+    CHECK(len == layout.size && !nvn_deswizzle(&d->d, 0, 0, src, words, sizeof words));
+    const int opaque = (words[0] & 0xffff) > (words[0] >> 16) || !(words[1] & (words[1] >> 1) & 0x55555555u);
+    nvn_gpu_tex_desc actual = *d;
+    if (opaque) actual.usage |= NVN_GPU_TEX_BC1_OPAQUE;
+    if (!nvn_gpu_ok(nvn_gpu_tex_create(&actual, out, err))) return -1;
+    const NVNcopyRegion region = {0, 0, 0, 4, 4, 1};
+    nvn_gpu_tex_upload(c, *out, 0, 0, &region, words, sizeof words, sizeof words);
+    if (!opaque) *plain_bytes = sizeof words;
+    return 1;
+}
+
+static void t_res_bc1_cold_create(void) {
+    const uint32_t opaque[] = {0x07e0f800, 0xe4e4e4e4}, punch[] = {0xf80007e0, 0xc0000000};
+    const uint32_t caps = NVN_GPU_CAP_BC1_SNAPSHOT | NVN_GPU_CAP_TEX_ASTC;
+    g_caps_extra |= caps;
+    for (int cpu = 0; cpu <= 1; cpu++) for (int alpha = 0; alpha <= 1; alpha++) {
+        res_fresh();
+        if (!cpu) g_tp.flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
+        tex_t t = mk_tex(9390, 0, alpha ? NVN_FORMAT_RGBA_DXT1_SRGB : NVN_FORMAT_RGBA_DXT1, 4, 4, 1, 0);
+        memcpy(t.mem, alpha ? punch : opaque, sizeof opaque);
+        g_cold_expect_tracked = cpu;
+        g_prot_n = 0;
+        const unsigned calls = g_cold_calls, hot = g_bc1_snapshots;
+        const int creates = g_tex_creates, releases = g_tex_releases;
+        nvn_be_sub_begin();
+        nvn_gpu_tex handle = rp_tex_resolve(&t, &g_fake_cmd);
+        CHECK(handle && !!(handle->d.usage & NVN_GPU_TEX_BC1_OPAQUE) == !alpha);
+        CHECK(g_tex_creates == creates + 1 && g_tex_releases == releases);
+        CHECK(g_cold_calls == calls + 1 && g_bc1_snapshots == hot && g_nup == 1 && g_up[0].pre);
+        CHECK(g_nup && !memcmp(g_up[0].first, alpha ? punch : opaque, sizeof opaque));
+        CHECK(rp_tex_resolve(&t, &g_fake_cmd) == handle && g_cold_calls == calls + 1);
+        nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        CHECK(g_tex_releases == releases);    // 窗口退出未放掉占位存储
+        if (!alpha) {
+            nvn_be_sub_begin();
+            nvn_gpu_tex plain = rp_tex_resolve_plain(&t, &g_fake_cmd);
+            CHECK(plain && plain != handle && !(plain->d.usage & NVN_GPU_TEX_BC1_OPAQUE));
+            CHECK(g_tex_creates == creates + 2);
+            nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+        }
+        nvn_be_tex_release(&t);
+    }
+
+    res_fresh();
+    tex_t t = mk_tex(9390, 0, NVN_FORMAT_RGBA_DXT1, 4, 4, 1, 0);
+    memcpy(t.mem, opaque, sizeof opaque);
+    g_prot_n = 0;
+    int creates = g_tex_creates;
+    unsigned calls = g_cold_calls, hot = g_bc1_snapshots;
+    uint64_t pool_key = 0;
+    g_buf_cpu_auto = 1;
+    nvn_be_pool_add(g_tp.mem, g_tp.size);
+    nvn_be_sub_begin();
+    uint64_t write = rp_buf_gpu_write_note((uintptr_t)t.mem, sizeof opaque, &pool_key);
+    CHECK(write);
+    CHECK(!rp_tex_resolve(&t, &g_fake_cmd));
+    CHECK(g_tex_creates == creates && g_cold_calls == calls && !g_prot_n);
+    rp_buf_gpu_write_land(pool_key, write, 0);
+    g_buf_cpu_auto = 0;
+
+    g_cold_oom = 1;
+    CHECK(!rp_tex_resolve(&t, &g_fake_cmd));
+    CHECK(g_tex_creates == creates && g_cold_calls == calls + 1 && !g_nup);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_sub_begin();
+    CHECK(rp_tex_resolve(&t, &g_fake_cmd) && g_tex_creates == creates + 1 && g_cold_calls == calls + 2);
+    g_bc_fail_pre = 1;
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    CHECK(!g_bc_fail_pre);
+    nvn_be_sub_begin();
+    CHECK(rp_tex_resolve(&t, &g_fake_cmd) && g_tex_creates == creates + 1 && g_bc1_snapshots == hot + 1);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_tex_release(&t);
+    nvn_be_pool_del(g_tp.mem);
+
+    res_fresh();
+    t = mk_tex(9390, 0, NVN_FORMAT_RGBA_DXT1, 4, 4, 1, 0);
+    memcpy(t.mem, opaque, sizeof opaque);
+    creates = g_tex_creates;
+    calls = g_cold_calls;
+    g_bc1_cold_off = 1;
+    nvn_be_sub_begin();
+    nvn_gpu_tex old = rp_tex_resolve(&t, &g_fake_cmd);
+    CHECK(old && (old->d.usage & NVN_GPU_TEX_BC1_OPAQUE));
+    CHECK(g_tex_creates == creates + 2 && g_cold_calls == calls);
+    nvn_be_sub_commit(); fake_complete(NVN_GPU_DONE_OK);
+    nvn_be_tex_release(&t);
+    g_bc1_cold_off = 0;
+    g_cold_expect_tracked = 0;
+    g_caps_extra &= ~caps;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && (!strcmp(argv[1], "--bc-byte-equal") || !strcmp(argv[1], "--bc-byte-equal-negative"))) {
         t_res_bc_byte_equal(!strcmp(argv[1], "--bc-byte-equal"));
@@ -1198,6 +1309,12 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && !strcmp(argv[1], "--dirtylog-off")) g_flag_buf_dirtylog = 0;   // 整套以开关关再跑一遍：贴图核对走逐页退回路径
     if (argc > 1 && !strcmp(argv[1], "--gpu-window")) { t_res_tex_window_gpu(); return g_fail ? 1 : 0; }
+    if (argc > 1 && !strcmp(argv[1], "--bc1-create-snapshot")) {
+        t_res_bc1_cold_create();
+        printf("BC1 cold create: %d checks, %d failures\n", g_checks, g_fail);
+        return g_fail ? 1 : 0;
+    }
+    t_res_bc1_cold_create();
     t_res_bc1_rebind();
     t_res_bc1_plain_retry();
     if (argc > 1 && !strcmp(argv[1], "--bc1-rebind")) {

@@ -4,7 +4,9 @@
 #define main backend_fixture_main
 #define nvn_plat_flag backend_fixture_flag
 #define nvn_plat_log backend_fixture_log
+#define __wrap_vkGetPhysicalDeviceFormatProperties backend_fixture_format_properties
 #include "t_backend_vk.c"
+#undef __wrap_vkGetPhysicalDeviceFormatProperties
 #undef nvn_plat_log
 #undef nvn_plat_flag
 #undef main
@@ -13,7 +15,7 @@
 #include "nvn_bcdec.h"
 #include "nvn_deswizzle.h"
 
-static int bc_timing;
+static int bc_timing, cold_fixture;
 static unsigned bc_timed_dispatches, bc_missing_dispatches;
 void nvn_plat_log(int level, const char *category, const char *message) {
     if (!strcmp(category, "bc-upload")) {
@@ -27,6 +29,7 @@ void nvn_plat_log(int level, const char *category, const char *message) {
 
 int nvn_plat_flag(const char *name, int dflt) {
     if (!strcmp(name, "nvk_bc_upload_time")) return bc_timing;
+    if (cold_fixture && !strcmp(name, "nvk_texmem")) return 0;   // 每张夹具图计一次真实分配
     return backend_fixture_flag(name, dflt);
 }
 
@@ -318,7 +321,276 @@ static void check_bc1_pack(void) {
           "BC1 checked pack preserves supplied bytes");
 }
 
+enum { COLD_WIDTH = 35, COLD_HEIGHT = 37, COLD_LEVELS = 6, COLD_LAYERS = 2 };
+static _Thread_local int probe_astc;
+enum { COLD_OK, COLD_DENY_ASTC, COLD_OOM_ASTC };
+static _Thread_local int cold_watch, cold_fault, cold_allocate;
+static _Thread_local unsigned cold_created, cold_allocated, cold_destroyed, cold_astc;
+static _Thread_local VkImage cold_failed_image;
+static _Thread_local VkFormat cold_format;
+void bc1_fixture_payload(nvn_gpu_cmd c, nvn_gpu_tex t, nvn_gpu_buf dst);
+
+static int astc_format(VkFormat fmt) {
+    return fmt == VK_FORMAT_ASTC_4x4_UNORM_BLOCK || fmt == VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
+}
+
+VKAPI_ATTR void VKAPI_CALL __real_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice, VkFormat, VkFormatProperties *);
+VKAPI_ATTR void VKAPI_CALL __wrap_vkGetPhysicalDeviceFormatProperties(VkPhysicalDevice p, VkFormat fmt, VkFormatProperties *props) {
+    backend_fixture_format_properties(p, fmt, props);
+    if (probe_astc && astc_format(fmt))
+        props->optimalTilingFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL __real_vkGetPhysicalDeviceImageFormatProperties(
+    VkPhysicalDevice, VkFormat, VkImageType, VkImageTiling, VkImageUsageFlags, VkImageCreateFlags, VkImageFormatProperties *);
+VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkGetPhysicalDeviceImageFormatProperties(
+    VkPhysicalDevice p, VkFormat fmt, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage,
+    VkImageCreateFlags flags, VkImageFormatProperties *props) {
+    if (probe_astc && astc_format(fmt))
+        return __real_vkGetPhysicalDeviceImageFormatProperties(p, VK_FORMAT_R8G8B8A8_UNORM, type, tiling, usage, flags, props);
+    return __real_vkGetPhysicalDeviceImageFormatProperties(p, fmt, type, tiling, usage, flags, props);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL __real_vkCreateImage(
+    VkDevice, const VkImageCreateInfo *, const VkAllocationCallbacks *, VkImage *);
+VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateImage(
+    VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *image) {
+    VkImageCreateInfo carrier = *ci;
+    const int astc = astc_format(ci->format);
+    if (astc) {
+        // Lavapipe 没有 ASTC LDR；BC3 每块同为 4×4 /16 字节。只用作不透明字节载体。
+        if (probe_astc) carrier.format = ci->format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK ?
+            VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+    }
+    const int target = cold_watch && ci->extent.width == COLD_WIDTH && ci->extent.height == COLD_HEIGHT &&
+        (ci->usage & VK_IMAGE_USAGE_SAMPLED_BIT) && (astc || ci->format == VK_FORMAT_R8G8B8A8_UNORM);
+    if (target && astc) {
+        cold_astc++;
+        if (cold_fault == COLD_DENY_ASTC) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    VkResult rc = __real_vkCreateImage(d, &carrier, a, image);
+    if (target && rc == VK_SUCCESS) {
+        cold_created++;
+        cold_format = ci->format;
+        cold_allocate = 1;
+        if (astc && cold_fault == COLD_OOM_ASTC) cold_failed_image = *image;
+    }
+    return rc;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL __real_vkAllocateMemory(VkDevice, const VkMemoryAllocateInfo *,
+        const VkAllocationCallbacks *, VkDeviceMemory *);
+VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkAllocateMemory(VkDevice d, const VkMemoryAllocateInfo *ai,
+        const VkAllocationCallbacks *a, VkDeviceMemory *mem) {
+    const int target = cold_allocate;
+    cold_allocate = 0;
+    if (target && cold_failed_image) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    VkResult rc = __real_vkAllocateMemory(d, ai, a, mem);
+    if (target && rc == VK_SUCCESS) cold_allocated++;
+    return rc;
+}
+
+VKAPI_ATTR void VKAPI_CALL __real_vkDestroyImage(VkDevice, VkImage, const VkAllocationCallbacks *);
+VKAPI_ATTR void VKAPI_CALL __wrap_vkDestroyImage(VkDevice d, VkImage image, const VkAllocationCallbacks *a) {
+    if (cold_watch && cold_failed_image == image) {
+        cold_failed_image = VK_NULL_HANDLE;
+        cold_destroyed++;
+    }
+    __real_vkDestroyImage(d, image, a);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL __real_vkCreateImageView(VkDevice, const VkImageViewCreateInfo *,
+        const VkAllocationCallbacks *, VkImageView *);
+VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateImageView(VkDevice d, const VkImageViewCreateInfo *ci,
+        const VkAllocationCallbacks *a, VkImageView *view) {
+    VkImageViewCreateInfo carrier = *ci;
+    if (probe_astc && astc_format(ci->format))
+        carrier.format = ci->format == VK_FORMAT_ASTC_4x4_SRGB_BLOCK ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+    return __real_vkCreateImageView(d, &carrier, a, view);
+}
+
+static nvn_gpu_pipe sample_pipe(const char *dir, nvn_gpu_shader *shader) {
+    nvn_gpu_layout_ent entries[] = {
+        { .set = 0, .binding = 0, .cls = NVN_GPU_RES_TEX_SAMP, .access = NVN_GPU_ACC_R, .count = 1, .stages = 1u << NVN_GPU_SH_CS },
+        { .set = 0, .binding = 1, .cls = NVN_GPU_RES_SSBO, .access = NVN_GPU_ACC_R, .count = 1, .stages = 1u << NVN_GPU_SH_CS },
+        { .set = 0, .binding = 2, .cls = NVN_GPU_RES_SSBO, .access = NVN_GPU_ACC_W, .count = 1, .stages = 1u << NVN_GPU_SH_CS },
+    };
+    nvn_gpu_layout layout = { .ent = entries, .nent = 3 };
+    return mk_cpipe(dir, "samp_at.comp", &layout, shader);
+}
+
+static unsigned dim(unsigned size, unsigned level) { return size >> level ? size >> level : 1; }
+
+static void observe_pixel(nvn_gpu_cmd c, nvn_gpu_pipe pipe, nvn_gpu_samp sampler,
+                          nvn_gpu_view view, nvn_gpu_buf coords, nvn_gpu_buf pixels) {
+    nvn_gpu_binding bindings[] = {
+        { .ent = 0, .cls = NVN_GPU_RES_TEX_SAMP, .u.ts = { .view = view, .samp = sampler } },
+        { .ent = 1, .cls = NVN_GPU_RES_SSBO, .u.b = { .buf = coords, .len = sizeof(float[2]) } },
+        { .ent = 2, .cls = NVN_GPU_RES_SSBO, .u.b = { .buf = pixels, .len = sizeof(float[4]) } },
+    };
+    nvn_gpu_set_pipe(c, pipe);
+    nvn_gpu_bind(c, NVN_GPU_SH_CS, bindings, 3);
+    nvn_gpu_dispatch(c, pipe, 1, 1, 1, NULL, 0);
+}
+
+static void check_cold(uint64_t signal, uint32_t format, int transparency, int fault, nvn_gpu_pipe pipe, nvn_gpu_samp sampler) {
+    const nvn_gpu_tex_desc td = {
+        .d = {.target = NVN_TEXTURE_TARGET_2D_ARRAY, .format = format, .width = COLD_WIDTH, .height = COLD_HEIGHT,
+              .depth = COLD_LAYERS, .levels = COLD_LEVELS},
+        .usage = NVN_GPU_TEX_SAMPLED | NVN_GPU_TEX_CPU_UPLOAD,
+    };
+    nvn_texlayout layout;
+    nvn_tex_layout(&td.d, &layout);
+    const uint32_t colors[][2] = {{0x001ff800, 0}, {0x001f07e0, 0xaaaaaaaa}, {0x0000001f, 0}};
+    const uint32_t transparent[] = {0x00000000, 3};
+    size_t row[COLD_LEVELS], plane[COLD_LEVELS], total = 0;
+    for (unsigned l = 0; l < COLD_LEVELS; l++) {
+        row[l] = ((dim(COLD_WIDTH, l) + 3) / 4) * 8;
+        plane[l] = row[l] * ((dim(COLD_HEIGHT, l) + 3) / 4);
+        total += plane[l] * COLD_LAYERS;
+    }
+    uint8_t *guest = calloc(1, layout.size), *expected = malloc(total);
+    nvn_gpu_buf packed = make_buf(total, NVN_GPU_MEM_SHARED, NULL);
+    nvn_gpu_buf astc_bytes = make_buf(2 * total, NVN_GPU_MEM_SHARED, NULL);
+    nvn_gpu_buf reference_bytes = make_buf(2 * total, NVN_GPU_MEM_SHARED, NULL);
+    nvn_gpu_tex tex = NULL, plain = NULL, reference = NULL;
+    nvn_gpu_view view = NULL;
+    nvn_gpu_buf coords = NULL, pixels = NULL;
+    nvn_gpu_err err = {0};
+    if (!guest || !expected || !packed || !astc_bytes || !reference_bytes) {
+        CHECK(0, "BC1 cold fixture allocation");
+        goto done;
+    }
+    for (unsigned l = 0, at = 0; l < COLD_LEVELS; l++) for (unsigned y = 0; y < COLD_LAYERS; y++) {
+        for (unsigned off = 0; off < plane[l]; off += 8)
+            memcpy(expected + at + off, colors[(l + y + off / 8) % 3], sizeof colors[0]);
+        if (transparency && l == COLD_LEVELS - 1 && y == COLD_LAYERS - 1) memcpy(expected + at, transparent, sizeof transparent);
+        CHECK(!nvn_swizzle(&td.d, l, y, expected + at, row[l], guest), "cold source mip/layer packing");
+        at += plane[l];
+    }
+
+    nvn_gpu_cmd c = begin_cmd();
+    uint64_t plain_bytes = 0;
+    cold_created = cold_allocated = cold_destroyed = cold_astc = 0;
+    cold_failed_image = VK_NULL_HANDLE;
+    cold_format = VK_FORMAT_UNDEFINED;
+    cold_fault = fault;
+    cold_watch = 1;
+    int result = nvn_gpu_tex_create_bc1_snapshot(c, &td, guest, layout.size, 1, &tex, &plain_bytes, &err);
+    cold_watch = 0;
+    CHECK(result == 1 && tex, "BC1 cold create/record rc=%d %s", result, err.why);
+    const int use_astc = !transparency && fault == COLD_OK;
+    CHECK(cold_created == 1u + (fault == COLD_OOM_ASTC) && cold_allocated == 1 &&
+          cold_destroyed == (unsigned)(fault == COLD_OOM_ASTC), "BC1 cold one successful backing");
+    CHECK(cold_astc == (unsigned)!transparency && astc_format(cold_format) == use_astc &&
+          plain_bytes == (use_astc ? 0 : total), "BC1 cold selects exact alpha format");
+    if (result != 1 || !tex || astc_format(cold_format) != use_astc) {
+        nvn_gpu_cmd_abort(c);
+        goto done;
+    }
+    if (transparency && format == NVN_FORMAT_RGBA_DXT1) {
+        nvn_gpu_cmd_abort(c);
+        c = begin_cmd();
+        nvn_gpu_tex replacement = NULL;
+        cold_watch = 1;
+        CHECK(nvn_gpu_tex_bc1_snapshot(c, tex, guest, layout.size, 2, &replacement, &plain_bytes) == 1 &&
+              !replacement && plain_bytes == total && cold_created == 1, "BC1 cold abort retry preserves sole backing");
+        cold_watch = 0;
+        if (replacement) nvn_gpu_tex_release(replacement);
+    }
+    for (unsigned l = 0, at = 0; l < COLD_LEVELS; l++) for (unsigned y = 0; y < COLD_LAYERS; y++) {
+        nvn_gpu_copy_tex_buf(c, tex, l, y, NULL, packed, at, row[l], plane[l]);
+        at += plane[l];
+    }
+    if (use_astc) {
+        bc1_fixture_payload(c, tex, astc_bytes);
+        CHECK(OK(nvn_gpu_tex_create(&td, &plain, &err)) && plain, "reference plain create");
+        uint64_t ref_plain;
+        if (plain) {
+            CHECK(nvn_gpu_tex_bc1_snapshot(c, plain, guest, layout.size, 2, &reference, &ref_plain) == 1 &&
+                  reference, "hot route reference ASTC encode");
+            if (reference) bc1_fixture_payload(c, reference, reference_bytes);
+        }
+    } else if (transparency) {
+        view_t v = {.set_target = 1, .target = NVN_TEXTURE_TARGET_2D, .set_levels = 1, .base_level = COLD_LEVELS - 1,
+                    .nlevels = 1, .set_layers = 1, .min_layer = COLD_LAYERS - 1, .nlayers = 1};
+        const float uv[2] = {0.5f, 0.5f};
+        coords = make_buf(sizeof uv, NVN_GPU_MEM_SHARED, uv);
+        pixels = make_buf(16, NVN_GPU_MEM_SHARED, NULL);
+        CHECK(OK(nvn_gpu_view_create(tex, &v, &view, &err)) && view && coords && pixels, "cold punch-through view");
+        if (view && coords && pixels) observe_pixel(c, pipe, sampler, view, coords, pixels);
+    }
+    const int submitted = OK(nvn_gpu_cmd_commit(c, signal, on_done, NULL, &err)) &&
+                          OK(nvn_gpu_fence_wait(signal, S2A_TEST_FENCE_NS, &err));
+    CHECK(submitted, "BC1 cold submit: %s", err.why);
+    if (submitted) {
+        CHECK(!memcmp(buf_cpu(packed), expected, total), "BC1 cold compressed shadow byte parity");
+        if (use_astc && reference) CHECK(!memcmp(buf_cpu(astc_bytes), buf_cpu(reference_bytes), 2 * total),
+                                          "BC1 cold ASTC block byte parity against old route");
+        if (pixels && view) {
+            const float zero[4] = {0};
+            CHECK(!memcmp(buf_cpu(pixels), zero, sizeof zero), "BC1 cold punch-through alpha sample");
+        }
+    }
+    printf("BC1 cold fmt=%#x transparency=%d fault=%d creates=%u allocs=%u failed-destroy=%u bytes=%zu\n",
+           format, transparency, fault, cold_created, cold_allocated, cold_destroyed, total);
+done:
+    if (view) nvn_gpu_view_release(view);
+    if (pixels) nvn_gpu_buf_release(pixels, NULL, NULL);
+    if (coords) nvn_gpu_buf_release(coords, NULL, NULL);
+    if (packed) nvn_gpu_buf_release(packed, NULL, NULL);
+    if (astc_bytes) nvn_gpu_buf_release(astc_bytes, NULL, NULL);
+    if (reference_bytes) nvn_gpu_buf_release(reference_bytes, NULL, NULL);
+    if (tex) nvn_gpu_tex_release(tex);
+    if (plain) nvn_gpu_tex_release(plain);
+    if (reference) nvn_gpu_tex_release(reference);
+    free(guest);
+    free(expected);
+}
+
+static int run_cold(const char *shaders) {
+    char why[256] = {0};
+    if (s2a_vk_device_create(&g_dev, why, sizeof why)) {
+        fprintf(stderr, "BC1 cold fixture device: %s\n", why);
+        return 2;
+    }
+    probe_astc = !g_dev.core_features.textureCompressionASTC_LDR;
+    g_dev.core_features.textureCompressionASTC_LDR = VK_TRUE;
+    g_dev.core_features.textureCompressionBC = VK_FALSE;
+    g_dev.bc_decode_mask |= (1u << (NVN_FORMAT_RGBA_DXT1 - NVN_FORMAT_RGB_DXT1)) |
+                            (1u << (NVN_FORMAT_RGBA_DXT1_SRGB - NVN_FORMAT_RGB_DXT1));
+    cold_fixture = 1;
+    g_desc.host_device = &g_dev;
+    g_desc.app_label = "bc1-cold-create";
+    if (!open_backend()) return 2;
+    nvn_gpu_shader shader = NULL;
+    nvn_gpu_pipe pipe = sample_pipe(shaders, &shader);
+    nvn_gpu_samp sampler = NULL;
+    samp_par sp = {0};
+    nvn_gpu_err err = {0};
+    CHECK(pipe && OK(nvn_gpu_samp_create(&sp, &sampler, &err)) && sampler, "cold fixture sampling pipeline");
+    static const struct { uint32_t format; int transparency, fault; } cases[] = {
+        {NVN_FORMAT_RGBA_DXT1, 0, COLD_OK},
+        {NVN_FORMAT_RGBA_DXT1_SRGB, 0, COLD_OK},
+        {NVN_FORMAT_RGBA_DXT1, 1, COLD_OK},
+        {NVN_FORMAT_RGBA_DXT1_SRGB, 1, COLD_OK},
+        {NVN_FORMAT_RGBA_DXT1, 0, COLD_DENY_ASTC},
+        {NVN_FORMAT_RGBA_DXT1, 0, COLD_OOM_ASTC},
+    };
+    if (sampler && pipe) {
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+            check_cold(i + 1, cases[i].format, cases[i].transparency, cases[i].fault, pipe, sampler);
+    }
+    if (sampler) nvn_gpu_samp_release(sampler);
+    if (shader) nvn_gpu_shader_release(shader);
+    CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "BC1 cold fixture close: %s", err.why);
+    CHECK(!s2a_vk_device_destroy(&g_dev, 1), "BC1 cold fixture device destroy");
+    printf("BC1 cold cases=%zu failures=%d carrier=%d\n", sizeof cases / sizeof cases[0], g_fail, probe_astc);
+    return g_fail ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--cold")) return run_cold(argv[2]);
     if (argc != 1 && argc != 2) return 2;
     check_bc1_pack();
     if (argc == 2 && !strcmp(argv[1], "--pack-only")) {
