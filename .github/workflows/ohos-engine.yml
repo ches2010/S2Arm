@@ -1,0 +1,119 @@
+name: ohos-engine
+
+# 产出：libS2AEngine.so（OHOS arm64，引擎本体）。
+# 链路：公开源码 codecs（opus/libvpx，仓库工具按固定版本+SHA256 下载）→ ohos/native →
+#   ohos/audio → .NET10 NativeAOT（linux-musl-arm64）→ link_engine.py（--no-undefined，无桩）。
+# 上游自己把「全量 NativeAOT + 最终 libS2AEngine.so 链接」标为未验：这条线红是常态，
+# 报错读失败日志（会作为 ohos-engine-logs-* 产物带回来）修，不插桩。
+# 触发：手动（Actions → ohos-engine → Run workflow）；或本 workflow / 构建脚本自身变更。
+# 游戏代码、密钥、签名材料一概不经过本流程。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ohos-engine.yml'
+      - '.github/scripts/ci-build-engine.sh'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ohos-engine-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    name: libS2AEngine.so（未验闭合）
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 短 SHA（产物命名用）
+        run: echo "SHORT_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.x'
+
+      - name: 宿主工具
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build unzip cmake
+
+      - name: 缓存 SDK 包与 hvigor（与外壳 workflow 同键共享）
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/s2arm-ohos-emu/dl
+            ~/.cache/s2arm-ohos-emu/hvigor
+          key: ohos-sdk-${{ runner.os }}-26.0.0-hvigor-6.26.20-v1
+
+      - name: 精装 SDK（无模拟器）
+        run: bash .github/scripts/ci-setup-ohos-sdk.sh
+
+      - name: 缓存公开源码 codecs（opus/vpx 及其构建产物）
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/ohos-codecs/deps
+            ~/ohos-codecs/out
+          key: ohos-codecs-v1-26.0.0-${{ hashFiles('ohos/codecs/build.py','services/opus/build.sh','services/vpx/build.sh') }}
+
+      - name: 缓存 NuGet 包
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-v1-${{ hashFiles('**/*.csproj') }}
+
+      - name: 构建引擎（codecs → native → audio → NativeAOT → link）
+        run: bash .github/scripts/ci-build-engine.sh
+
+      - name: 收集产物
+        if: success()
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "$HOME/ohos-engine-out/engine/libS2AEngine.so" dist/
+          if [ -f "$HOME/ohos-engine-out/engine/libS2AEngine.stripped.so" ]; then
+            cp "$HOME/ohos-engine-out/engine/libS2AEngine.stripped.so" dist/
+          fi
+          if [ -f "$HOME/ohos-engine-out/engine/manifest.json" ]; then
+            cp "$HOME/ohos-engine-out/engine/manifest.json" dist/
+          fi
+          if [ -f "$HOME/ohos-engine-out/aot-link-inputs.txt" ]; then
+            cp "$HOME/ohos-engine-out/aot-link-inputs.txt" dist/
+          fi
+          if [ -f "$HOME/ohos-codecs/out/build-report.json" ]; then
+            cp "$HOME/ohos-codecs/out/build-report.json" dist/
+          fi
+          (cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: 上传引擎产物
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: s2arm-ohos-engine-${{ env.SHORT_SHA }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: 失败时带走构建日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ohos-engine-logs-${{ env.SHORT_SHA }}
+          path: |
+            /home/runner/ohos-engine-out
+            /home/runner/ohos-codecs/out
+          if-no-files-found: warn
