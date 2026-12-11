@@ -76,6 +76,7 @@ static int g_c207_nlog, g_c207_badlog; static char g_c207_firstbad[512];
 // C89（局中补写）：-1 = 用后端缺省；>= 0 = 把对应的调试开关读成这个值（后端在开会话时读一次，所以要在 open 之前设、open 之后撤）。
 static int g_plc_thr_new = -1, g_plc_thr_first_ms = -1, g_plc_thr_every_ms = -1;
 static int g_stg_std_flag = -1;   // C202：-1 = 后端缺省；>= 0 = 把调试开关 nvk_stg_std 读成这个值（后端在开会话时读一次，所以要在 open 之前设）
+static int g_test_bound_fb;   // C201 专测普通 framebuffer 的视图反查寿命。
 static int g_ulist_flag = -1, g_fbdrop_flag = -1;   // C201：nvk_ulist：-1 = 生产缺省，>= 0 = 读成这个值；nvk_fbdrop：-1 = 自检档（整套用例的默认），-2 = 生产缺省，>= 0 = 读成这个值（改完要让后端的开关缓存作废：nvn_vk_dbg_view_stat(5)）
 static int g_dsetrec_flag = -1;   // C204：nvk_dset_rec：-1 = 整套用例的默认（环境变量 S2A_TEST_DSET_REC=0 / 1 指定；没设就读生产缺省），-2 = 生产缺省，>= 0 = 读成这个值（后端在开会话时读一次）
 static int g_pool_rec_flag = -1;    // 整池组回收 nvk_pool_rec：-1 = 后端缺省（开），>= 0 = 读成这个值（t_pool_table.c 的回收用例用；改完调 nvn_gpu_vk_test_pool_memo_refresh）
@@ -102,6 +103,7 @@ int nvn_plat_flag(const char *name, int dflt) {
     }
     if (!strcmp(name, "nvk_ulist") && g_ulist_flag >= 0) return g_ulist_flag;
     // 整套用例在 nvk_fbdrop=2（自检档）下跑：视图销毁走快路之后再全表扫一遍，扫到残留（反查表没记到的帧缓冲）就报红，main 末尾核「残留 0」。
+    if (g_test_bound_fb && !strcmp(name, "nvk_imageless_fb")) return 0;
     if (!strcmp(name, "nvk_fbdrop") && g_fbdrop_flag != -2) return g_fbdrop_flag >= 0 ? g_fbdrop_flag : 2;   // -2 = 读成生产缺省（C201 核缺省档的行为）
     if (!strcmp(name, "nvk_stg_std") && g_stg_std_flag >= 0) return g_stg_std_flag;
     if ((!strcmp(name, "nvk_gpu_deswizzle") || !strcmp(name, "nvk_bcdec_prewarm")) && g_plc_test_game_only) return 0;
@@ -7817,6 +7819,12 @@ static void c197_pass_cache(void) {
 //    销毁「当过附件」的视图，缓存里恰好少 1 个帧缓冲（只有一个帧缓冲含它），全表扫仍 +0；
 //    颜色 + 深度两个附件的通道：先销毁深度视图，帧缓冲少 1；再用新深度视图开同一个颜色视图（槽可能复用、代数不同）后销毁颜色视图，新帧缓冲也要拆掉。
 uint64_t nvn_vk_dbg_view_stat(int which);
+static int c201_open_backend(void) {
+    g_test_bound_fb = 1;
+    const int opened = open_backend();
+    g_test_bound_fb = 0;
+    return opened;
+}
 static void c201_set_flags(int ulist, int fbdrop) { g_ulist_flag = ulist; g_fbdrop_flag = fbdrop; (void)nvn_vk_dbg_view_stat(5); }
 static void c201_check_chain(const char *what, int upto) {
     uint64_t bad = nvn_vk_dbg_view_stat(4);
@@ -12546,7 +12554,7 @@ int main(int argc, char **argv) {
     }
     if (getenv("S2A_TEST_C201_ONLY")) {   // 开发时只跑 C201（视图销毁的两处线性代价；run.sh 不设这个变量）
         memset(&g_desc, 0, sizeof g_desc); g_desc.host_device = &g_dev; g_desc.app_label = "nvn-backend-vk-test";
-        if (!open_backend()) return 1;
+        if (!c201_open_backend()) return 1;
         c201_view_list();
         c201_fb_scan(0);
         c201_fb_scan(1);
@@ -13045,7 +13053,7 @@ int main(int argc, char **argv) {
     rp_dep_mode_test(argv[1]);
 #endif
     c208_dyn_ubo(argv[1]);   // 动态 UBO 偏移（#1233）：关 / 开两个臂各开一次会话
-    if (!open_backend()) return 1;   // C201 同样自己一个会话
+    if (!c201_open_backend()) return 1;   // C201 同样自己一个会话
     c201_view_list();
     c201_fb_scan(0);
     c201_fb_scan(1);

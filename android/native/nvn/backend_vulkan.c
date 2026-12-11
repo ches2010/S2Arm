@@ -206,6 +206,8 @@ struct nvn_gpu_tex_s {
     VkFormat format, sample_format;
     VkImageAspectFlags aspect;
     VkImageUsageFlags usage;
+    VkImageCreateFlags fb_image_flags;
+    uint8_t fb_image_known;   // 只有实际从 VkImageCreateInfo 留下元数据的图才进 imageless。
     VkImageLayout layout;
     uint32_t w, h, depth, levels, layers, samples, nvn_format, target;
     nvn_texdesc original_desc;   // 原客体排布（含 packaged 宽对齐），不能从宿主图像反推
@@ -223,6 +225,13 @@ struct nvn_gpu_tex_s {
     uint8_t fb_snap, fb_ready;
     struct fb_key { uint32_t target, nvn_format, w, h, depth, levels, samples, usage; } fbk;
     struct nvn_gpu_tex_s *all_next;
+};
+
+struct layered_attachment {
+    struct layered_attachment *next;
+    VkImageView view;
+    VkImageUsageFlags usage;
+    uint32_t layers;
 };
 
 struct nvn_gpu_view_s {
@@ -246,7 +255,8 @@ struct nvn_gpu_view_s {
     VkComponentMapping components; // 反馈快照保持采样视图的通道映射
     uint32_t att_layer;          // 当附件时取的层 / 3D 深度切片（视图没设层范围 = 0）
     VkImageView att;             // 附件形态（一级一层的 2D 视图），第一次当附件时建（view_attachment）
-    VkImageView att_n; uint32_t att_nl;   // 分层通道的附件形态（起始层起 att_nl 层的 2D 阵列视图，一级），第一次当分层附件时建
+    VkImageUsageFlags att_usage;  // 恒等单层附件形态的有效用途。
+    struct layered_attachment *att_layers;   // 按层数保留，和持有该视图的命令段同寿命。
     VkImageView img;             // 图像形态（恒等通道映射），第一次当存储图像时建：存储图像视图必须恒等映射（view_image_form）
     VkImageView depth_blit[2];   // 辅助深度模板拷贝的恒等单级单层采样视图，随本视图保活与释放
     // 反查表：这个视图当过附件的帧缓冲（帧缓冲缓存槽位 + 代 + 句柄）。视图销毁时只拆这几项，
@@ -540,7 +550,9 @@ struct nvn_gpu_cmd_s {
     uint16_t feedback_read_mask; // 颜色 bit0..7、深度模板物理附件 bit8：本物理通道 LOAD / NONE
     int recording;
     int in_pass;                 // 逻辑通道；pending_pass.renderPass 非空时尚未录物理 Begin
-    VkRenderPassBeginInfo pending_pass; // 只延后全 LOAD，不带清屏值或其他指向栈的指针
+    VkRenderPassBeginInfo pending_pass; // 只延后全 LOAD，不保存指向栈的指针。
+    VkImageView pending_fb_views[9];
+    uint8_t pending_fb_count;
     unsigned area_cuts;
     // 上一道全屏障之后录过「缓冲作目标」的传输：传输只在开头带屏障，绘制有渲染通道开头的外部依赖兜着，
     // 计算派发没有，所以派发前按它补一道（开段置 1：前置段 / 上一段的传输写，段末那道屏障只对主机可见）
@@ -718,6 +730,7 @@ enum { POOL_VIEW_BUCKETS = 4096 };
 enum bcdec_state { BCDEC_IDLE, BCDEC_RUNNING, BCDEC_READY, BCDEC_FAILED };
 
 struct nvn_gpu_vk {
+    int imageless_fb;
     struct s2a_vk_device *dev;
     PFN_vkGetImageMemoryRequirements2 image_requirements2;
     int dedicated_rt_alloc;
@@ -1998,8 +2011,8 @@ static void destroy_tex_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_tex_s *t) {
     struct nvn_gpu_tex_s **pp = &vk->texs;
     while (*pp && *pp != t) pp = &(*pp)->all_next;
     if (*pp) *pp = t->all_next;
+    // 缺省采样视图不出现在 make_pass 的附件列表。
     LIFE_T0;
-    pc_drop_view(t->view); LIFE_ADD(6);
     if (t->view) vkDestroyImageView(vk->d, t->view, NULL);
     if (t->image) vkDestroyImage(vk->d, t->image, NULL);
     tex_release_memory(vk->d, t, 1, vk->closing || vk->device_lost);
@@ -2062,7 +2075,13 @@ static void destroy_view_locked(struct nvn_gpu_vk *vk, struct nvn_gpu_view_s *v)
     LIFE_T0;
     pc_drop_view_fast(v, v->att); pc_drop_view_fast(v, v->img); pc_drop_view_fast(v, v->view); LIFE_ADD(6);
     if (v->att) vkDestroyImageView(vk->d, v->att, NULL);
-    if (v->att_n) vkDestroyImageView(vk->d, v->att_n, NULL);
+    while (v->att_layers) {
+        struct layered_attachment *layer = v->att_layers;
+        v->att_layers = layer->next;
+        pc_drop_view_fast(v, layer->view);
+        vkDestroyImageView(vk->d, layer->view, NULL);
+        free(layer);
+    }
     if (v->img) vkDestroyImageView(vk->d, v->img, NULL);
     for (unsigned i = 0; i < 2; i++) if (v->depth_blit[i]) vkDestroyImageView(vk->d, v->depth_blit[i], NULL);
     if (v->view) vkDestroyImageView(vk->d, v->view, NULL);
@@ -3785,6 +3804,7 @@ nvn_gpu_rc nvn_gpu_open(const nvn_gpu_open_desc *d, nvn_gpu_err *err) {
     memset(g_sh_ht, 0, sizeof g_sh_ht);
     g_sh_shared = g_sh_made = 0;
     g.dev = dev;
+    g.imageless_fb = dev->imageless_framebuffer_enabled && nvn_plat_flag("nvk_imageless_fb", 1);
     if (s2a_vk_effective_api(dev->properties.apiVersion) >= VK_API_VERSION_1_1)
         g.image_requirements2 = (PFN_vkGetImageMemoryRequirements2)vkGetDeviceProcAddr(dev->device, "vkGetImageMemoryRequirements2");
     g.dedicated_rt_alloc = g.image_requirements2 && nvn_plat_flag("nvk_dedicated_rt_alloc", 1) == 1;
@@ -4141,7 +4161,12 @@ nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     while (vw) {
         struct nvn_gpu_view_s *vn = vw->all_next;
         if (vw->att) vkDestroyImageView(g.d, vw->att, NULL);
-        if (vw->att_n) vkDestroyImageView(g.d, vw->att_n, NULL);
+        while (vw->att_layers) {
+            struct layered_attachment *layer = vw->att_layers;
+            vw->att_layers = layer->next;
+            vkDestroyImageView(g.d, layer->view, NULL);
+            free(layer);
+        }
         if (vw->view) vkDestroyImageView(g.d, vw->view, NULL);
         free(vw);
         vw = vn;
@@ -7892,48 +7917,61 @@ static const void *view_usage_next(const struct nvn_gpu_tex_s *t, VkFormat vf, V
 // nl = 所在通道的层数（nvn_gpu_pass_desc.layers）。分层通道（nl > 1，程序的顶点 / 几何阶段写层号）要起始层起 nl 层的 2D 阵列视图，
 // 图元按层号落到对应层（3D 贴图：深度切片，要 2D_ARRAY_COMPATIBLE）；单层形态只有第 0 层，写到更高层的图元全丢（八方旅人调色 LUT 32 片只剩第 0 片）。
 // 视图自己的层数不够 nl 时回空（回放核心按附件可给的层数定 nl，正常走不到）。
-static VkImageView view_attachment(struct nvn_gpu_view_s *v, uint32_t nl) {
+static VkImageView view_attachment(struct nvn_gpu_view_s *v, uint32_t nl, VkImageUsageFlags *usage) {
     struct nvn_gpu_tex_s *t = v->tex;
     if (v->p16_remap) return VK_NULL_HANDLE;   // #975：恒等形态会按退回格式的分量顺序写，调用方具名报红
-    int image3d = t->target == NVN_TEXTURE_TARGET_3D && t->depth > 1;
-    if (nl > 1) {
-        if (v->layers < nl || (image3d && !t->array_compatible)) return VK_NULL_HANDLE;
-        gmu_lock_rt();
-        if (v->att_n && v->att_nl != nl) { pc_drop_view(v->att_n); vkDestroyImageView(g.d, v->att_n, NULL); v->att_n = VK_NULL_HANDLE; }
-        if (!v->att_n) {
-            VkImageViewCreateInfo ci;
-            memset(&ci, 0, sizeof ci);
-            ci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-            ci.image = t->image;
-            ci.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-            ci.format = v->format ? v->format : t->format;
-            ci.subresourceRange = (VkImageSubresourceRange){t->aspect, v->base_level, 1, image3d ? v->att_layer : v->base_layer, nl};
-            VkImageViewUsageCreateInfo vu; ci.pNext = view_usage_next(t, ci.format, &vu);
-            OC(OC_VIEW);
-            { LIFE_T0; if (vkCreateImageView(g.d, &ci, NULL, &v->att_n) != VK_SUCCESS) v->att_n = VK_NULL_HANDLE; LIFE_ADD(4); }
-            v->att_nl = v->att_n ? nl : 0;
-        }
-        VkImageView r = v->att_n;
-        pthread_mutex_unlock(&g_mu);
-        return r;
+    const int image3d = t->target == NVN_TEXTURE_TARGET_3D && t->depth > 1;
+    const uint32_t layers = nl > 1 ? nl : 1;
+    if (layers == 1 && !v->swizzled && v->levels == 1 && v->layers == 1 &&
+        v->type == VK_IMAGE_VIEW_TYPE_2D && v->aspect == t->aspect) {
+        *usage = v->usage;
+        return v->view;
     }
-    if (!v->swizzled && v->levels == 1 && v->layers == 1 && v->type == VK_IMAGE_VIEW_TYPE_2D && v->aspect == t->aspect) return v->view;
+    if ((layers > 1 && v->layers < layers) || (image3d && !t->array_compatible)) return VK_NULL_HANDLE;
+
     gmu_lock_rt();
-    if (!v->att && !(image3d && !t->array_compatible)) {
-        VkImageViewCreateInfo ci;
-        memset(&ci, 0, sizeof ci);
-        ci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        ci.image = t->image;
-        ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        ci.format = v->format ? v->format : t->format;
-        ci.subresourceRange = (VkImageSubresourceRange){t->aspect, v->base_level, 1, image3d ? v->att_layer : v->base_layer, 1};
-        VkImageViewUsageCreateInfo vu; ci.pNext = view_usage_next(t, ci.format, &vu);
-        OC(OC_VIEW);
-        { LIFE_T0; if (vkCreateImageView(g.d, &ci, NULL, &v->att) != VK_SUCCESS) v->att = VK_NULL_HANDLE; LIFE_ADD(4); }
+    VkImageView result = v->att;
+    *usage = v->att_usage;
+    struct layered_attachment *layer = NULL;
+    if (layers > 1) {
+        for (layer = v->att_layers; layer && layer->layers != layers; layer = layer->next) {}
+        if (layer) {
+            *usage = layer->usage;
+            pthread_mutex_unlock(&g_mu);
+            return layer->view;
+        }
+        layer = calloc(1, sizeof *layer);
+        result = VK_NULL_HANDLE;
+        if (!layer) { pthread_mutex_unlock(&g_mu); return VK_NULL_HANDLE; }
     }
-    VkImageView r = v->att;
+    if (!result) {
+        VkImageViewCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = t->image,
+                                   .viewType = layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
+                                   .format = v->format ? v->format : t->format,
+                                   .subresourceRange = {t->aspect, v->base_level, 1,
+                                                        image3d ? v->att_layer : v->base_layer, layers}};
+        VkImageViewUsageCreateInfo vu;
+        ci.pNext = view_usage_next(t, ci.format, &vu);
+        OC(OC_VIEW);
+        LIFE_T0;
+        if (vkCreateImageView(g.d, &ci, NULL, &result) != VK_SUCCESS) result = VK_NULL_HANDLE;
+        LIFE_ADD(4);
+        if (result) {
+            *usage = ci.pNext ? vu.usage : t->usage;
+            if (layer) {
+                layer->view = result;
+                layer->usage = *usage;
+                layer->layers = layers;
+                layer->next = v->att_layers;
+                v->att_layers = layer;
+            } else {
+                v->att = result;
+                v->att_usage = *usage;
+            }
+        } else free(layer);
+    }
     pthread_mutex_unlock(&g_mu);
-    return r;
+    return result;
 }
 
 // 图像形态的视图：存储图像视图必须用恒等通道映射（Vulkan 规定 image 视图不参与通道映射），而采样视图可能带着
@@ -7976,7 +8014,21 @@ static struct pc_rp *g_pc_rp; static uint32_t g_pc_nrp, g_pc_rpcap;
 // （未命中就只能 vkCreateFramebuffer，7–12 微秒一个）。表从 2048 加到 8192、探测 24 加到 32，专门压未命中率；
 // 反查表（pc_fb_note_desc / pc_drop_view_fast）在容量变大后仍然是按视图定点拆，不做全表扫描。
 enum { PC_FB_N = 8192, PC_FB_PROBE = 32 };
-struct pc_fb { VkRenderPass rp; uint32_t natt, w, h, layers; VkImageView v[9]; VkFramebuffer fb; uint32_t gen; int tomb; };
+struct pc_fb_attachment {
+    VkImageCreateFlags flags;
+    VkImageUsageFlags usage;
+    uint32_t w, h, layers, nfmt;
+    VkFormat fmt[3];
+};
+struct pc_fb {
+    VkRenderPass rp;
+    uint32_t natt, w, h, layers;
+    VkImageView v[9];
+    struct pc_fb_attachment *shape;   // imageless 键只保存创建参数，普通键仍保存附件句柄。
+    VkFramebuffer fb;
+    uint32_t gen;
+    int tomb;
+};
 static struct pc_fb g_pc_fb[PC_FB_N];
 static VkRenderPass pc_pass(const VkRenderPassCreateInfo *ci, const VkAttachmentDescription *att, uint32_t natt,
                             const VkAttachmentReference *col, uint32_t ncol, const VkAttachmentReference *dref,
@@ -8013,29 +8065,93 @@ static VkRenderPass pc_pass(const VkRenderPassCreateInfo *ci, const VkAttachment
 }
 static uint32_t g_fb_gen;   // 帧缓冲缓存槽的代：槽被复用时，视图反查表里记的旧引用会因代不同而被忽略
 static uint64_t g_fb_hit, g_fb_miss, g_fb_create_ns;   // 读数（nvk_pass_prof）：帧缓冲命中 / 未命中 / 新建耗时
-static VkFramebuffer pc_fb(const VkFramebufferCreateInfo *fi, int *cached, int *slot_out, uint32_t *gen_out) {
-    VkFramebuffer fb = VK_NULL_HANDLE; *cached = 0; if (slot_out) *slot_out = -1; if (gen_out) *gen_out = 0;
-    if (!g_pc_use || fi->attachmentCount > 9) { OC(OC_FB); return vkCreateFramebuffer(g.d, fi, NULL, &fb) == VK_SUCCESS ? fb : VK_NULL_HANDLE; }
-    if (!g_pc_use || fi->attachmentCount > 9) { OC(OC_FB); return vkCreateFramebuffer(g.d, fi, NULL, &fb) == VK_SUCCESS ? fb : VK_NULL_HANDLE; }
-    uint64_t h = (uint64_t)(uintptr_t)fi->renderPass * 0x9E3779B97F4A7C15ull ^ ((uint64_t)fi->width << 40 | (uint64_t)fi->height << 16 | fi->layers);
-    for (uint32_t i = 0; i < fi->attachmentCount; i++) h = (h ^ (uint64_t)(uintptr_t)fi->pAttachments[i]) * 0x100000001B3ull;
+static int pass_prof_on(void);
+
+static VkFramebuffer pc_fb_create(const VkFramebufferCreateInfo *fi, const struct pc_fb_attachment *shape, int prof) {
+    VkFramebufferCreateInfo ci = *fi;
+    VkFramebufferAttachmentImageInfoKHR info[9];
+    VkFramebufferAttachmentsCreateInfoKHR chain = {
+        .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENTS_CREATE_INFO_KHR,
+        .attachmentImageInfoCount = fi->attachmentCount, .pAttachmentImageInfos = info,
+    };
+    if (shape) {
+        for (uint32_t i = 0; i < fi->attachmentCount; i++) {
+            const struct pc_fb_attachment *a = &shape[i];
+            info[i] = (VkFramebufferAttachmentImageInfoKHR){
+                .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENT_IMAGE_INFO_KHR,
+                .flags = a->flags, .usage = a->usage, .width = a->w, .height = a->h,
+                .layerCount = a->layers, .viewFormatCount = a->nfmt, .pViewFormats = a->fmt,
+            };
+        }
+        ci.flags |= VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT_KHR;
+        ci.pAttachments = NULL;
+        ci.pNext = &chain;
+    }
+    OC(OC_FB);
+    if (prof) __atomic_fetch_add(&g_fb_miss, 1, __ATOMIC_RELAXED);
+    const uint64_t start = prof ? now_ns() : 0;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    LIFE_T0;
+    const VkResult rc = vkCreateFramebuffer(g.d, &ci, NULL, &fb);
+    LIFE_ADD(3);
+    if (rc != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (prof) __atomic_fetch_add(&g_fb_create_ns, now_ns() - start, __ATOMIC_RELAXED);
+    return fb;
+}
+
+static VkFramebuffer pc_fb(const VkFramebufferCreateInfo *fi, const struct pc_fb_attachment *shape, int prof,
+                           int *cached, int *slot_out, uint32_t *gen_out, int *imageless) {
+    *cached = 0; *slot_out = -1; *gen_out = 0; *imageless = 0;
+    if (!g_pc_use || fi->attachmentCount > 9) return pc_fb_create(fi, NULL, prof);
+    if (!fi->attachmentCount) shape = NULL;
+    if (shape) for (uint32_t i = 0; i < fi->attachmentCount; i++) {
+        if (!shape[i].nfmt) { shape = NULL; break; }
+    }
+    *imageless = shape != NULL;
+    const size_t shape_bytes = fi->attachmentCount * sizeof *shape;
+    const size_t view_bytes = fi->attachmentCount * sizeof *fi->pAttachments;
+    uint64_t h = (uint64_t)(uintptr_t)fi->renderPass * 0x9E3779B97F4A7C15ull ^
+                 ((uint64_t)fi->width << 40 | (uint64_t)fi->height << 16 | fi->layers);
+    if (shape) {
+        h ^= 0x85EBCA77C2B2AE63ull;
+        for (uint32_t i = 0; i < fi->attachmentCount; i++) {
+            const struct pc_fb_attachment *a = &shape[i];
+            h = (h ^ ((uint64_t)a->w << 32 | a->h)) * 0x100000001B3ull;
+            h = (h ^ ((uint64_t)a->flags << 32 | a->usage) ^ a->layers) * 0x100000001B3ull;
+            for (uint32_t j = 0; j < a->nfmt; j++) h = (h ^ (uint32_t)a->fmt[j]) * 0x100000001B3ull;
+        }
+    } else for (uint32_t i = 0; i < fi->attachmentCount; i++)
+        h = (h ^ (uint64_t)(uintptr_t)fi->pAttachments[i]) * 0x100000001B3ull;
     pthread_mutex_lock(&g_pc_mu);
     int slot = -1;
     for (uint32_t p = 0; p < PC_FB_PROBE; p++) {
         struct pc_fb *e = &g_pc_fb[(h + p) % PC_FB_N];
         if (!e->fb) { if (slot < 0) slot = (int)((h + p) % PC_FB_N); if (!e->tomb) break; continue; }
-        if (e->rp == fi->renderPass && e->natt == fi->attachmentCount && e->w == fi->width && e->h == fi->height && e->layers == fi->layers &&
-            !memcmp(e->v, fi->pAttachments, fi->attachmentCount * sizeof(VkImageView))) { fb = e->fb; *cached = 1; __atomic_fetch_add(&g_fb_hit, 1, __ATOMIC_RELAXED); pthread_mutex_unlock(&g_pc_mu); return fb; }
+        if (e->rp != fi->renderPass || e->natt != fi->attachmentCount || e->w != fi->width ||
+            e->h != fi->height || e->layers != fi->layers || !!e->shape != !!shape) continue;
+        if (shape ? memcmp(e->shape, shape, shape_bytes) : memcmp(e->v, fi->pAttachments, view_bytes)) continue;
+        const VkFramebuffer fb = e->fb;
+        *cached = 1;
+        if (prof) __atomic_fetch_add(&g_fb_hit, 1, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&g_pc_mu);
+        return fb;
     }
-    OC(OC_FB);
-    __atomic_fetch_add(&g_fb_miss, 1, __ATOMIC_RELAXED);
-    { struct timespec f0; clock_gettime(CLOCK_MONOTONIC, &f0); LIFE_T0; VkResult fr_ = vkCreateFramebuffer(g.d, fi, NULL, &fb); LIFE_ADD(3); if (fr_ != VK_SUCCESS) { pthread_mutex_unlock(&g_pc_mu); return VK_NULL_HANDLE; }
-      struct timespec f1; clock_gettime(CLOCK_MONOTONIC, &f1);
-      __atomic_fetch_add(&g_fb_create_ns, (uint64_t)(f1.tv_sec - f0.tv_sec) * 1000000000ull + (uint64_t)f1.tv_nsec - (uint64_t)f0.tv_nsec, __ATOMIC_RELAXED); }
-    if (slot >= 0) { struct pc_fb *e = &g_pc_fb[slot]; memset(e, 0, sizeof *e); e->rp = fi->renderPass; e->natt = fi->attachmentCount; e->w = fi->width; e->h = fi->height; e->layers = fi->layers;
-        memcpy(e->v, fi->pAttachments, fi->attachmentCount * sizeof(VkImageView)); e->fb = fb; e->gen = ++g_fb_gen; *cached = 1;
-        if (slot_out) { *slot_out = slot; }
-        if (gen_out) { *gen_out = e->gen; } }
+    VkFramebuffer fb = pc_fb_create(fi, shape, prof);
+    if (fb && slot >= 0) {
+        struct pc_fb_attachment *key = shape ? malloc(shape_bytes) : NULL;
+        if (key || !shape) {
+            struct pc_fb *e = &g_pc_fb[slot];
+            *e = (struct pc_fb){.rp = fi->renderPass, .natt = fi->attachmentCount,
+                                .w = fi->width, .h = fi->height, .layers = fi->layers,
+                                .shape = key, .fb = fb, .gen = ++g_fb_gen};
+            if (key) memcpy(key, shape, shape_bytes);
+            else {
+                memcpy(e->v, fi->pAttachments, view_bytes);
+                *slot_out = slot; *gen_out = e->gen;
+            }
+            *cached = 1;
+        }
+    }
     pthread_mutex_unlock(&g_pc_mu);
     return fb;
 }
@@ -8045,7 +8161,7 @@ static uint32_t pc_drop_view_n(VkImageView v) {   // 全表扫：拆掉含这个
     if (!v) return 0;
     __atomic_fetch_add(&g_pc_scan_n, 1, __ATOMIC_RELAXED);
     pthread_mutex_lock(&g_pc_mu);
-    for (uint32_t i = 0; i < PC_FB_N; i++) { struct pc_fb *e = &g_pc_fb[i]; if (!e->fb) continue;
+    for (uint32_t i = 0; i < PC_FB_N; i++) { struct pc_fb *e = &g_pc_fb[i]; if (!e->fb || e->shape) continue;
         for (uint32_t k = 0; k < e->natt; k++) if (e->v[k] == v) { vkDestroyFramebuffer(g.d, e->fb, NULL); memset(e, 0, sizeof *e); e->tomb = 1; n++; break; } }
     pthread_mutex_unlock(&g_pc_mu);
     return n;
@@ -8098,7 +8214,10 @@ static void pc_fb_note_desc(const nvn_gpu_pass_desc *d, int slot, uint32_t gen, 
 }
 static void pc_destroy_all(void) {
     pthread_mutex_lock(&g_pc_mu);
-    for (uint32_t i = 0; i < PC_FB_N; i++) if (g_pc_fb[i].fb) vkDestroyFramebuffer(g.d, g_pc_fb[i].fb, NULL);
+    for (uint32_t i = 0; i < PC_FB_N; i++) {
+        if (g_pc_fb[i].fb) vkDestroyFramebuffer(g.d, g_pc_fb[i].fb, NULL);
+        free(g_pc_fb[i].shape);
+    }
     memset(g_pc_fb, 0, sizeof g_pc_fb);
     for (uint32_t i = 0; i < g_pc_nrp; i++) vkDestroyRenderPass(g.d, g_pc_rp[i].rp, NULL);
     free(g_pc_rp); g_pc_rp = NULL; g_pc_nrp = g_pc_rpcap = 0;
@@ -8116,7 +8235,30 @@ static int pass_p16_reject(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d) 
     return 0;
 }
 // 按槽序记录实际挂载的附件，包括同一图像的不同级或层。
-static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9], VkAttachmentDescription att[9],
+static void pc_fb_attachment_shape(struct pc_fb_attachment *a, const struct nvn_gpu_view_s *v,
+                                  uint32_t layers, VkImageUsageFlags usage, VkFormat pass_format) {
+    const struct nvn_gpu_tex_s *t = v->tex;
+    const VkFormat format = v->format ? v->format : t->format;
+    *a = (struct pc_fb_attachment){0};
+    if (!t->fb_image_known || !usage || format != pass_format || v->base_level >= 32) return;
+    const uint32_t w = t->w >> v->base_level, h = t->h >> v->base_level;
+    a->flags = t->fb_image_flags;
+    a->usage = usage;
+    a->w = w ? w : 1;
+    a->h = h ? h : 1;
+    a->layers = layers ? layers : 1;
+    if (!t->fmt_n) {
+        a->fmt[0] = format;
+        a->nfmt = 1;
+    } else for (unsigned i = 0; i < t->fmt_n; i++) if (t->fmt_list[i] == format) {
+        a->nfmt = t->fmt_n;
+        memcpy(a->fmt, t->fmt_list, a->nfmt * sizeof a->fmt[0]);
+        break;
+    }
+}
+
+static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9], struct pc_fb_attachment *shape,
+                              VkAttachmentDescription att[9],
                               VkAttachmentReference col[8], VkAttachmentReference *dref, uint32_t *natt_out, int *has_depth,
                               struct nvn_gpu_tex_s *att_tex[9], int feedback, uint16_t read_mask,
                               VkExtent2D *granularity) {
@@ -8148,8 +8290,10 @@ static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9
         att[a].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
         col[ncol].attachment = a;
         col[ncol].layout = VK_IMAGE_LAYOUT_GENERAL;
-        fb_views[a] = view_attachment(v, d->layers);
+        VkImageUsageFlags view_usage;
+        fb_views[a] = view_attachment(v, d->layers, &view_usage);
         if (!fb_views[a]) return VK_NULL_HANDLE;
+        if (shape) pc_fb_attachment_shape(&shape[a], v, d->layers, view_usage, att[a].format);
         ncol++; a++;
     }
     *has_depth = 0;
@@ -8176,8 +8320,10 @@ static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9
         att[a].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
         dref->attachment = a;
         dref->layout = VK_IMAGE_LAYOUT_GENERAL;
-        fb_views[a] = view_attachment(v, d->layers);
+        VkImageUsageFlags view_usage;
+        fb_views[a] = view_attachment(v, d->layers, &view_usage);
         if (!fb_views[a]) return VK_NULL_HANDLE;
+        if (shape) pc_fb_attachment_shape(&shape[a], v, d->layers, view_usage, att[a].format);
         *has_depth = 1;
         a++;
     }
@@ -8262,6 +8408,14 @@ static int pass_rec_add(struct nvn_gpu_cmd_s *c, VkRenderPass rp, VkFramebuffer 
     return 1;
 }
 
+static int pass_keep_uncached(struct nvn_gpu_cmd_s *c, VkRenderPass rp, VkFramebuffer fb) {
+    if (pass_rec_add(c, rp, fb)) return 1;
+    if (fb) vkDestroyFramebuffer(g.d, fb, NULL);
+    if (rp) vkDestroyRenderPass(g.d, rp, NULL);
+    set_sticky(c, NVN_GPU_E_OOM, "通道列表分配失败");
+    return 0;
+}
+
 // 这张图是不是当前通道的附件（同一张图的任意级 / 层都算：Vulkan 的布局是整张图的）
 static int pass_attached(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t) {
     if (!c->in_pass) return 0;
@@ -8321,8 +8475,13 @@ static void pass_begin_query(struct nvn_gpu_cmd_s *c) {
 
 #include "backend_vulkan_late_depth.inc"
 
-static void pass_record_begin(struct nvn_gpu_cmd_s *c, const VkRenderPassBeginInfo *bi,
+static void pass_record_begin(struct nvn_gpu_cmd_s *c, VkRenderPassBeginInfo bi, const VkImageView *attachments,
                               const nvn_gpu_pass_desc *d, unsigned natt, int has_depth) {
+    VkRenderPassAttachmentBeginInfoKHR chain = {
+        .sType = VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO_KHR,
+        .attachmentCount = natt, .pAttachments = attachments,
+    };
+    if (attachments) bi.pNext = &chain;
     if (c->tsq && c->ntsp < TS_PASS_MAX) {
         c->tsp[c->ntsp].w = (uint16_t)d->w; c->tsp[c->ntsp].h = (uint16_t)d->h;
         c->tsp[c->ntsp].draws = 0; c->tsp[c->ntsp].ncol = (uint8_t)(natt - has_depth);
@@ -8330,17 +8489,19 @@ static void pass_record_begin(struct nvn_gpu_cmd_s *c, const VkRenderPassBeginIn
         vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->tsq, 2 + 2 * c->ntsp);
     }
     pd_pass_begin(c, d->occlusion);
-    vkCmdBeginRenderPass(c->cb, bi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBeginRenderPass(c->cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
     c->late_depth_load = d->depth.view &&
         (d->depth.load == NVN_GPU_LOAD_LOAD || (c->feedback_read_mask & (1u << 8)));
     if (d->depth.load == NVN_GPU_LOAD_CLEAR && !(c->feedback_read_mask & (1u << 8)))
-        late_depth_clear_pass(c, d->depth.view, d->layers, bi->renderArea);
+        late_depth_clear_pass(c, d->depth.view, d->layers, bi.renderArea);
 }
 
 static void pass_materialize(struct nvn_gpu_cmd_s *c) {
     if (!c->pending_pass.renderPass) return;
     const nvn_gpu_pass_desc *d = &c->pass_desc;
-    pass_record_begin(c, &c->pending_pass, d, c->pass_natt, d->depth.view || d->stencil.view);
+    pass_record_begin(c, c->pending_pass, c->pending_fb_count ? c->pending_fb_views : NULL,
+                      d, c->pass_natt, d->depth.view || d->stencil.view);
+    c->pending_fb_count = 0;
     c->pending_pass.renderPass = VK_NULL_HANDLE;
     pass_begin_query(c);
 }
@@ -8380,6 +8541,7 @@ static int pass_reopen(struct nvn_gpu_cmd_s *c, int continue_occlusion) {
     pass_read_sync(c);
     if (cont_ok) occl_spare_reset(c, &cont);   // 通道外：新要的续段块整块重置
     VkImageView fb_views[9];
+    struct pc_fb_attachment shapes[9];
     VkAttachmentDescription att[9];
     VkAttachmentReference col[8];
     VkAttachmentReference dref = {0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
@@ -8388,7 +8550,8 @@ static int pass_reopen(struct nvn_gpu_cmd_s *c, int continue_occlusion) {
     int has_depth = 0;
     g_pc_use = pc_on();
     if (pass_p16_reject(c, &d)) return 0;
-    VkRenderPass pass = make_pass(&d, fb_views, att, col, &dref, &natt, &has_depth, att_tex, c->feedback_on, c->feedback_read_mask, NULL);
+    struct pc_fb_attachment *shape = g.imageless_fb && g_pc_use ? shapes : NULL;
+    VkRenderPass pass = make_pass(&d, fb_views, shape, att, col, &dref, &natt, &has_depth, att_tex, c->feedback_on, c->feedback_read_mask, NULL);
     if (!pass) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "通道重开：渲染通道创建失败"); return 0; }
     for (uint32_t i = 0; i < natt; i++) {
         image_barrier(c, att_tex[i], VK_IMAGE_LAYOUT_GENERAL);
@@ -8403,21 +8566,22 @@ static int pass_reopen(struct nvn_gpu_cmd_s *c, int continue_occlusion) {
     fi.width = d.w;
     fi.height = d.h;
     fi.layers = d.layers ? d.layers : 1;
-    int fb_cached = 0, fbsl = -1; uint32_t fbgen = 0;
-    VkFramebuffer fb = pc_fb(&fi, &fb_cached, &fbsl, &fbgen);
+    int fb_cached, fbsl, imageless;
+    uint32_t fbgen;
+    VkFramebuffer fb = pc_fb(&fi, shape, pass_prof_on(), &fb_cached, &fbsl, &fbgen, &imageless);
     if (!fb) { if (!g_pc_use) vkDestroyRenderPass(g.d, pass, NULL); set_sticky(c, NVN_GPU_E_UNSUPPORTED, "通道重开：vkCreateFramebuffer 失败"); return 0; }
-    pc_fb_note_desc(&d, fbsl, fbgen, fb);
+    if (!pass_keep_uncached(c, g_pc_use ? VK_NULL_HANDLE : pass, fb_cached ? VK_NULL_HANDLE : fb)) return 0;
+    if (fbsl >= 0) pc_fb_note_desc(&d, fbsl, fbgen, fb);
     VkRenderPassBeginInfo bi;
     VkClearValue clear[9];
     pass_begin_info(&d, pass, fb, natt, has_depth, &bi, clear, (VkExtent2D){0});
-    pass_record_begin(c, &bi, &d, natt, has_depth);
+    pass_record_begin(c, bi, imageless ? fb_views : NULL, &d, natt, has_depth);
     c->in_pass = 1;   // 通道的其它状态（尺寸 / 格式 / 颜色槽 / 层数）与原来一致，不重设
     c->pass_occl = d.occlusion;
     if (cont_ok && rc_is(c->sticky, NVN_GPU_OK)) occl_spare_begin(c, occ, &cont);   // 新通道里接着数
     c->pass_desc.area_w = c->pass_desc.area_h = 0;
     c->pass_natt = natt;
     for (uint32_t i = 0; i < natt; i++) c->pass_tex[i] = att_tex[i];
-    if (!pass_rec_add(c, g_pc_use ? VK_NULL_HANDLE : pass, fb_cached ? VK_NULL_HANDLE : fb)) { set_sticky(c, NVN_GPU_E_OOM, "通道列表分配失败"); return 0; }
     return 1;
 }
 
@@ -8533,6 +8697,7 @@ static void pass_begin_held(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d,
         if (attachment_samples && attachment_samples != n) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "msaa_attachment_mismatch: 深度与颜色附件样本数不一致"); return; }
     }
     VkImageView fb_views[9];
+    struct pc_fb_attachment shapes[9];
     VkAttachmentDescription att[9];
     VkAttachmentReference col[8];
     VkAttachmentReference dref = {0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
@@ -8542,7 +8707,8 @@ static void pass_begin_held(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d,
     g_pc_use = pc_on();
     if (pass_p16_reject(c, d)) return;
     VkExtent2D granularity = {0};
-    VkRenderPass pass = make_pass(d, fb_views, att, col, &dref, &natt, &has_depth, att_tex, c->feedback_on,
+    struct pc_fb_attachment *shape = g.imageless_fb && g_pc_use ? shapes : NULL;
+    VkRenderPass pass = make_pass(d, fb_views, shape, att, col, &dref, &natt, &has_depth, att_tex, c->feedback_on,
                                   c->feedback_read_mask, d->area_w && d->area_h ? &granularity : NULL);
     PBP_STEP(0);
     if (!pass) { set_sticky(c, NVN_GPU_E_UNSUPPORTED, "渲染通道创建失败（附件格式 / 采样数）"); return; }
@@ -8566,8 +8732,9 @@ static void pass_begin_held(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d,
     fi.width = d->w;
     fi.height = d->h;
     fi.layers = d->layers ? d->layers : 1;
-    int fb_cached = 0, fbsl = -1; uint32_t fbgen = 0;
-    VkFramebuffer fb = pc_fb(&fi, &fb_cached, &fbsl, &fbgen);
+    int fb_cached, fbsl, imageless;
+    uint32_t fbgen;
+    VkFramebuffer fb = pc_fb(&fi, shape, pbp_on, &fb_cached, &fbsl, &fbgen, &imageless);
     PBP_STEP(2);
     if (!fb) {
         if (!g_pc_use) vkDestroyRenderPass(g.d, pass, NULL);
@@ -8576,13 +8743,16 @@ static void pass_begin_held(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d,
     }
     VkRenderPassBeginInfo bi;
     VkClearValue clear[9];
+    if (!pass_keep_uncached(c, g_pc_use ? VK_NULL_HANDLE : pass, fb_cached ? VK_NULL_HANDLE : fb)) return;
     pass_begin_info(d, pass, fb, natt, has_depth, &bi, clear, granularity);
     if (!held && pass_all_load_store(att, att_tex, natt)) {
         c->pending_pass = bi;
         c->pending_pass.clearValueCount = 0;
         c->pending_pass.pClearValues = NULL;
+        c->pending_fb_count = imageless ? (uint8_t)natt : 0;
+        if (imageless) memcpy(c->pending_fb_views, fb_views, natt * sizeof *fb_views);
     } else {
-        pass_record_begin(c, &bi, d, natt, has_depth);
+        pass_record_begin(c, bi, imageless ? fb_views : NULL, d, natt, has_depth);
     }
     // 物理通道确实用 CLEAR 载入的面会改变快照源内容；反馈重开用 LOAD。
     for (uint32_t i = 0; i < natt; i++)
@@ -8619,11 +8789,9 @@ static void pass_begin_held(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d,
         struct nvn_gpu_view_s *dsv = d->depth.view ? d->depth.view : d->stencil.view;
         cmd_ref(c, dsv, REF_VIEW);
     }
-    pc_fb_note_desc(d, fbsl, fbgen, fb);
-    // 记在段上的只有「段做完要销毁」的：没进缓存的帧缓冲、缓存关着时的渲染通道对象
+    if (fbsl >= 0) pc_fb_note_desc(d, fbsl, fbgen, fb);
     PBP_STEP(4);
     if (pbp_on) pass_prof_finish();
-    if (!pass_rec_add(c, g_pc_use ? VK_NULL_HANDLE : pass, fb_cached ? VK_NULL_HANDLE : fb)) { set_sticky(c, NVN_GPU_E_OOM, "通道列表分配失败"); return; }
 #undef PBP_STEP
 }
 void nvn_gpu_pass_begin(nvn_gpu_cmd ch, const nvn_gpu_pass_desc *d) { pass_begin_held(ch, d, 0); }
@@ -8635,6 +8803,7 @@ void nvn_gpu_pass_end(nvn_gpu_cmd ch) {
     if (c->pending_pass.renderPass) {
         pass_prefix_dependency(c);
         c->pending_pass.renderPass = VK_NULL_HANDLE;
+        c->pending_fb_count = 0;
         c->in_pass = 0;
         c->pass_occl = 0;
         c->pass_natt = 0;
@@ -10372,6 +10541,8 @@ nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_g
     }
     LIFE_T0;
     t->usage = ci.usage;
+    t->fb_image_flags = ci.flags;
+    t->fb_image_known = 1;
     if (vkCreateImage(g.d, &ci, NULL, &t->image) != VK_SUCCESS) {
         free(t);
         return fail(err, NVN_GPU_E_UNSUPPORTED, "vkCreateImage 拒绝（格式 0x%x / usage 0x%x / %ux%u）", d->d.format, usage, d->d.width, d->d.height);
@@ -10463,7 +10634,6 @@ nvn_gpu_rc nvn_gpu_tex_create(const nvn_gpu_tex_desc *d, nvn_gpu_tex *out, nvn_g
     pthread_mutex_lock(&g_mu);
     if (!newimg_add_locked(t)) {
         pthread_mutex_unlock(&g_mu);
-        pc_drop_view(t->view);
         vkDestroyImageView(g.d, t->view, NULL);
         vkDestroyImage(g.d, t->image, NULL);
         tex_release_memory(g.d, t, 0, 0);

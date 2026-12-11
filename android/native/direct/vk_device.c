@@ -534,7 +534,7 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     const int want_cache_ctl = prop_int("debug.s2a.nvk_pipe_cache_ctl", 1) != 0;
     const int cache_ctl_enable = want_cache_ctl && has_cache_ctl &&
                                  cache_ctl_supported.pipelineCreationCacheControl == VK_TRUE;
-    const char *device_ext[30];
+    const char *device_ext[31];
     uint32_t device_ext_count = 0;
     if (fault.deviceFault) device_ext[device_ext_count++] = VK_EXT_DEVICE_FAULT_EXTENSION_NAME;
     if (hqr_enable) device_ext[device_ext_count++] = VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME;
@@ -559,6 +559,20 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
     // 格式列表（VkImageFormatListCreateInfo）：可改格式的颜色图按列表建，Adreno 才保 UBWC 帧缓冲压缩（backend_vulkan.c tex_fmt_allowed 一节）
     out->image_format_list_enabled = has_device_extension(out->physical, "VK_KHR_image_format_list");
     if (out->image_format_list_enabled) device_ext[device_ext_count++] = "VK_KHR_image_format_list";
+    VkPhysicalDeviceImagelessFramebufferFeaturesKHR imageless = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES_KHR,
+    };
+    if (out->image_format_list_enabled &&
+        has_device_extension(out->physical, VK_KHR_IMAGELESS_FRAMEBUFFER_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 query = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &imageless,
+        };
+        vkGetPhysicalDeviceFeatures2(out->physical, &query);
+        if (imageless.imagelessFramebuffer) {
+            out->imageless_framebuffer_enabled = 1;
+            device_ext[device_ext_count++] = VK_KHR_IMAGELESS_FRAMEBUFFER_EXTENSION_NAME;
+        }
+    }
     if (out->swapchain_maintenance1_enabled) device_ext[device_ext_count++] = "VK_EXT_swapchain_maintenance1";
     if (has_timeline) device_ext[device_ext_count++] = "VK_KHR_timeline_semaphore";
     // 时间戳换算成游戏时钟要用校准扩展求 GPU 域与 CLOCK_MONOTONIC 的偏移。两种扩展同名同签名，
@@ -810,6 +824,10 @@ int s2a_vk_device_create(struct s2a_vk_device *out, char *why, size_t why_size) 
         fault.deviceFaultVendorBinary = VK_FALSE;
         fault.pNext = (void *)device_info.pNext;
         device_info.pNext = &fault;
+    }
+    if (out->imageless_framebuffer_enabled) {
+        imageless.pNext = (void *)device_info.pNext;
+        device_info.pNext = &imageless;
     }
     if (gpl.graphicsPipelineLibrary) {
         gpl.pNext = (void *)device_info.pNext;
