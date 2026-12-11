@@ -47,12 +47,10 @@ cmake --build "$OUT/native" --parallel "$JOBS"
 NATIVE_A=$(find "$OUT/native" -name 'libs2arm_ohos_native.a' -print -quit)
 DIRECT_A=$(find "$OUT/native" -name 'libs2arm_ohos_direct.a' -print -quit)
 REWRITER_A=$(find "$OUT/native" -name 'libs2a_rewriter.a' -print -quit)
-CAPSTONE_A=$(find "$OUT/native" -name 'libcapstone.a' -print -quit)
 [ -n "$NATIVE_A" ] || die 'ohos/native 没产出 libs2arm_ohos_native.a'
 [ -n "$REWRITER_A" ] || die 'ohos/native 没产出 libs2a_rewriter.a（共享源清单含 nro_rewrite.c，静态库必须带改写器）'
-[ -n "$CAPSTONE_A" ] || die 'ohos/native 没产出 libcapstone.a'
-printf 'native   %s\ndirect   %s\nrewriter %s\ncapstone %s\n' \
-  "$NATIVE_A" "${DIRECT_A:-（无，不参与本次链接）}" "$REWRITER_A" "$CAPSTONE_A"
+printf 'native   %s\ndirect   %s\nrewriter %s（Capstone 对象已折入此归档）\n' \
+  "$NATIVE_A" "${DIRECT_A:-（无，不参与本次链接）}" "$REWRITER_A"
 
 step '3/5 ohos/audio（libs2arm_ohaudio.a）'
 cmake -S ohos/audio -B "$OUT/audio" -G Ninja \
@@ -85,7 +83,7 @@ step '5/5 link_engine.py（--no-undefined，无桩真链接）'
 LINK_ARGS=(--ndk "$NATIVE_SDK" --aot-object "$AOT_OBJ" --aot-link-inputs "$LINK_INPUTS"
   --native "$NATIVE_A" --audio "$AUDIO_A" --opus "$OPUS_A" --vpx "$VPX_A" --out "$OUT/engine")
 [ -n "$DIRECT_A" ] && LINK_ARGS+=(--direct "$DIRECT_A")
-LINK_ARGS+=(--rewriter "$REWRITER_A" --rewriter "$CAPSTONE_A")
+LINK_ARGS+=(--rewriter "$REWRITER_A")
 python3 ohos/link_engine.py "${LINK_ARGS[@]}"
 
 SO="$OUT/engine/libS2AEngine.so"
