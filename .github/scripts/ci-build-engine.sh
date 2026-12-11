@@ -34,14 +34,25 @@ VPX_A=$(find "$CODECS_OUT" -name 'libs2a_vpx.a' -print -quit)
 [ -n "$VPX_A" ] || die 'codecs 没产出 libs2a_vpx.a'
 printf 'opus  %s（%s B）\nvpx   %s（%s B）\n' "$OPUS_A" "$(stat -c%s "$OPUS_A")" "$VPX_A" "$(stat -c%s "$VPX_A")"
 
-step '2/5 ohos/native（libs2arm_ohos_native.a / libs2arm_ohos_direct.a）'
+step '2/5 ohos/native（libs2arm_ohos_native.a / libs2arm_ohos_direct.a / 改写器）'
+# 运行时改写器钉版依赖（Capstone 5.0.7 / LZ4 4.4.5，PyPI sdist 双 sha256，仓库自带工具）
+REWRITER_DEPS="$HOME/ohos-rewriter-deps"
+if [ ! -d "$REWRITER_DEPS/capstone-5.0.7/src" ] || [ ! -d "$REWRITER_DEPS/lz4-4.4.5" ]; then
+  python3 runtime/rewriter/prepare_deps.py "$REWRITER_DEPS"
+fi
 cmake -S ohos/native -B "$OUT/native" -G Ninja \
-  -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" -DOHOS_ARCH=arm64-v8a -DCMAKE_BUILD_TYPE=Release >/dev/null
+  -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" -DOHOS_ARCH=arm64-v8a -DCMAKE_BUILD_TYPE=Release \
+  -DS2A_REWRITER_DEPS="$REWRITER_DEPS" >/dev/null
 cmake --build "$OUT/native" --parallel "$JOBS"
 NATIVE_A=$(find "$OUT/native" -name 'libs2arm_ohos_native.a' -print -quit)
 DIRECT_A=$(find "$OUT/native" -name 'libs2arm_ohos_direct.a' -print -quit)
+REWRITER_A=$(find "$OUT/native" -name 'libs2a_rewriter.a' -print -quit)
+CAPSTONE_A=$(find "$OUT/native" -name 'libcapstone.a' -print -quit)
 [ -n "$NATIVE_A" ] || die 'ohos/native 没产出 libs2arm_ohos_native.a'
-printf 'native %s\ndirect %s\n' "$NATIVE_A" "${DIRECT_A:-（无，不参与本次链接）}"
+[ -n "$REWRITER_A" ] || die 'ohos/native 没产出 libs2a_rewriter.a（共享源清单含 nro_rewrite.c，静态库必须带改写器）'
+[ -n "$CAPSTONE_A" ] || die 'ohos/native 没产出 libcapstone.a'
+printf 'native   %s\ndirect   %s\nrewriter %s\ncapstone %s\n' \
+  "$NATIVE_A" "${DIRECT_A:-（无，不参与本次链接）}" "$REWRITER_A" "$CAPSTONE_A"
 
 step '3/5 ohos/audio（libs2arm_ohaudio.a）'
 cmake -S ohos/audio -B "$OUT/audio" -G Ninja \
@@ -74,6 +85,7 @@ step '5/5 link_engine.py（--no-undefined，无桩真链接）'
 LINK_ARGS=(--ndk "$NATIVE_SDK" --aot-object "$AOT_OBJ" --aot-link-inputs "$LINK_INPUTS"
   --native "$NATIVE_A" --audio "$AUDIO_A" --opus "$OPUS_A" --vpx "$VPX_A" --out "$OUT/engine")
 [ -n "$DIRECT_A" ] && LINK_ARGS+=(--direct "$DIRECT_A")
+LINK_ARGS+=(--rewriter "$REWRITER_A" --rewriter "$CAPSTONE_A")
 python3 ohos/link_engine.py "${LINK_ARGS[@]}"
 
 SO="$OUT/engine/libS2AEngine.so"
