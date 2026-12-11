@@ -782,7 +782,6 @@ static void *save_thread(void *arg) {
     long k = (long)(intptr_t)arg;
     uint8_t id[32];
     ident_fill(id, (int)(0x70 + k));
-    prog_setup((unsigned)(0x70 + k));
     for (int i = 0; i < 40; i++) {
         nvn_gpu_pipe_desc d;
         base_desc(&d);
@@ -953,7 +952,7 @@ static int read_all(const char *path, unsigned char **out, long *n) {
 // ---- 模式：重载之后旧标签必须作废 ----
 // 开局的第一次 load 会把槽里的内容整份换成文件里的那份（同一进程里先 note、后 load）：
 //   槽 0（文件里有）：槽号原样对得上，只有槽代号能认出「这已经不是当初那一份了」；
-//   槽 1（文件里没有）：载入后槽空着，槽代号没动，只有「槽还占着」这一条能拦住旧标签——
+//   槽 1（文件里没有）：载入后槽空着，旧标签必须失效——
 //     放过去的话这份配方就从清单里丢了（旧路径会把它重新记进来）。
 // 落盘的 uses 也要对：配方 0 = 3（载入）+ 1（完整路径）+ 1（标签）= 5；配方 1 = 1（重新记入）+ 1（标签）= 2。
 static int mode_tag_reload(void) {
@@ -995,6 +994,74 @@ static int mode_tag_reload(void) {
         const uint32_t uses = (uint32_t)u[0] | (uint32_t)u[1] << 8 | (uint32_t)u[2] << 16 | (uint32_t)u[3] << 24;
         CHECK(uses == (k == 0 ? 5u : 2u), "reload: persisted uses of record %d is %u, want %u", k, uses, k == 0 ? 5u : 2u);
     }
+    free(buf);
+    return g_fail;
+}
+
+// 空槽的上一个身份可能仍在内存。标签只有槽号、没有代号时，必须重新收下配方。
+static int mode_tag_invalid(void) {
+    nvn_gpu_pipe_desc a, b;
+    tag_recipe(&a, 0);
+    tag_recipe(&b, 1);
+    prog_setup(0x30);
+    const nvn_gpu_pipe np = tag_np(1);
+    CHECK(nvk_pipe_warm_note_prog(&a, &g_prog, tag_np(0)) == 1, "invalid tag: initial recipe");
+    nvk_pipe_warm_save();
+    CHECK(nvk_pipe_warm_note_prog(&b, &g_prog, np) == 1, "invalid tag: second recipe occupies a slot");
+    const uint64_t old = nvn_gpu_pipe_warm_tag(np);
+    CHECK(old >> 32 && (uint32_t)old == 2, "invalid tag: second recipe has slot 2 and a live generation");
+    CHECK(nvk_pipe_warm_load() == 1, "invalid tag: slot 2 is empty after loading only the first recipe");
+    nvn_gpu_pipe_warm_tag_set(np, (uint32_t)old);
+    CHECK(nvk_pipe_warm_note_prog(&b, &g_prog, np) == 1, "invalid tag: record the missing recipe");
+    struct nvk_pipe_warm_stats st;
+    nvk_pipe_warm_stats(&st);
+    CHECK(st.tag_hits == 0 && st.recorded == 3,
+          "invalid tag: generation zero must miss an empty slot (hits=%llu recorded=%llu)",
+          (unsigned long long)st.tag_hits, (unsigned long long)st.recorded);
+    CHECK(nvn_gpu_pipe_warm_tag(np) >> 32, "invalid tag: the full path installs a live generation");
+    return g_fail;
+}
+
+enum { TAG_MT_THREADS = 4, TAG_MT_NOTES = 4096 };
+
+static void *tag_mt_worker(void *arg) {
+    const nvn_gpu_pipe_desc *d = arg;
+    for (int i = 0; i < TAG_MT_NOTES; i++)
+        if (!nvk_pipe_warm_note_prog(d, &g_prog, tag_np(0))) return (void *)1;
+    return NULL;
+}
+
+static int mode_tag_mt(void) {
+    nvn_gpu_pipe_desc d;
+    tag_recipe(&d, 0);
+    prog_setup(0x30);
+    CHECK(nvk_pipe_warm_note_prog(&d, &g_prog, tag_np(0)) == 1, "tag mt: seed the tag before publishing to workers");
+    pthread_t workers[TAG_MT_THREADS];
+    unsigned n = 0;
+    while (n < TAG_MT_THREADS && !pthread_create(&workers[n], NULL, tag_mt_worker, &d)) n++;
+    CHECK(n == TAG_MT_THREADS, "tag mt: all workers started");
+    for (unsigned i = 0; i < n; i++) {
+        void *ret = NULL;
+        CHECK(!pthread_join(workers[i], &ret) && !ret, "tag mt: worker %u completed", i);
+    }
+    struct nvk_pipe_warm_stats st;
+    nvk_pipe_warm_stats(&st);
+    const unsigned hits = TAG_MT_THREADS * TAG_MT_NOTES;
+    CHECK(st.recorded == 1 && st.tag_hits == hits, "tag mt: one recipe, %u tag hits", hits);
+    nvk_pipe_warm_save();
+    char path[600];
+    if (file_path(path, sizeof path)) return 1;
+    unsigned char *buf;
+    long len;
+    const long bytes = 32 + 32 + NVK_PW_DESC_BYTES;
+    if (read_all(path, &buf, &len) || len != bytes + 4) {
+        CHECK(0, "tag mt: one saved recipe");
+        free(buf);
+        return 1;
+    }
+    const unsigned char *u = buf + bytes;
+    const uint32_t uses = (uint32_t)u[0] | (uint32_t)u[1] << 8 | (uint32_t)u[2] << 16 | (uint32_t)u[3] << 24;
+    CHECK(uses == hits + 1, "tag mt: persisted uses %u, want %u", uses, hits + 1);
     free(buf);
     return g_fail;
 }
@@ -1521,7 +1588,7 @@ static int mode_aging_epoch(void) {
 }
 
 static const char *k_modes[] = {"compute", "compute_off", "compute_first", "compute_keep", "fields", "dedup", "collide", "cap", "defcap", "hardcap", "frozen", "lease", "save", "load", "periodic", "save_race",
-                                "tag_reload", "tag_prog", "tag_twin",
+                                "tag_reload", "tag_invalid", "tag_mt", "tag_prog", "tag_twin",
                                 "aging_thrash", "aging_touch", "aging_epoch",
                                 "diag_thrash", "diag_vary", "diag_calm", "diag_evict", "diag_clear", "diag_mt"};
 static const char *k_bad[] = {"magic", "fmt", "descver", "entry", "count", "sum", "trunc", "payload"};
@@ -1586,6 +1653,7 @@ int main(int argc, char **argv) {
                           !strcmp(m, "defcap") ? mode_defcap : !strcmp(m, "hardcap") ? mode_hardcap :
                           !strcmp(m, "frozen") ? mode_frozen : !strcmp(m, "lease") ? mode_lease :
                           !strcmp(m, "save_race") ? mode_save_race : !strcmp(m, "tag_reload") ? mode_tag_reload :
+                          !strcmp(m, "tag_invalid") ? mode_tag_invalid : !strcmp(m, "tag_mt") ? mode_tag_mt :
                           !strcmp(m, "tag_prog") ? mode_tag_prog : !strcmp(m, "tag_twin") ? mode_tag_twin :
                           !strcmp(m, "aging_thrash") ? mode_aging_thrash : !strcmp(m, "aging_touch") ? mode_aging_touch :
                           !strcmp(m, "aging_epoch") ? mode_aging_epoch :

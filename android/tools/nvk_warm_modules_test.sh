@@ -121,27 +121,29 @@ text = src.read_text()
 inc = []
 for d in ('android/native', 'android/native/nvn', 'android/native/direct', 'graphics/nvn/replay', 'graphics/nvn/gfx/nvn', 'graphics/nvn/gfx/nvn/include', 'graphics/nvn/gfx/tex'):
     inc += ['-I', str(repo/d)]
-INS = '    g.fresh[slot] = 1;   // 新记进来的算本轮碰过：旧条目挤光之前不会被下一条新配方挤掉\n'
-TCH = '    g.fresh[slot] = 1;   // 命中（含 memo / 桶链 / 标签快路径）也算本轮碰过\n'
-LOAD = '    memset(g.fresh, 0, g.cap);   // 载入进来的都是旧条目：一次都还没被本轮碰过\n'
-RESET = '    memset(g.fresh, 0, g.cap);   // 全表都碰过了：新一轮，下一次起重新分「碰过 / 没碰过」\n    g.st.epochs++;\n'
-SEL = '        uint32_t *best = g.fresh[i] ? &hot : &cold;\n'
-CMP = '        if (*best == UINT32_MAX || g.uses[i] < g.uses[*best] || (g.uses[i] == g.uses[*best] && g.seen[i] < g.seen[*best])) *best = i;\n'
-TAG = '        pw_touch_locked(slot1 - 1);\n        g.st.tag_hits++;\n'
+INS = '    s->fresh = 1;   // 新记进来的算本轮碰过：旧条目挤光之前不会被下一条新配方挤掉\n'
+TCH = '    s->fresh = 1;   // 命中（含 memo / 桶链 / 标签快路径）也算本轮碰过\n'
+LOAD = '        g.hot[i].fresh = 0;   // 载入进来的都是旧条目：一次都还没被本轮碰过\n'
+RESET = '    for (uint32_t i = 0; i < g.cap; i++) g.hot[i].fresh = 0;   // 全表都碰过了：开新一轮\n    g.st.epochs++;\n'
+SEL = '        uint32_t *best = s->fresh ? &hot : &cold;\n'
+CMP = '        if (!b || s->uses < b->uses || (s->uses == b->uses && s->seen < b->seen)) *best = i;\n'
+TAG = '            pw_touch_locked(s);\n            g.st.tag_hits++;\n'
 # (名字, 改动, 必须全部出现的断言片段)——产品里只有一条规则；满表淘汰以前的老规则 = 改坏项 no-fresh-preference
 cases = [
     ('new-not-fresh', [(INS, '')], ['aging thrash:']),                                  # 新记进来不算碰过：新配方又会互相挤
     ('hit-not-fresh', [(TCH, '')], ['aging touch:']),                                    # 命中不算碰过：刚被命中的旧条目照样被挤
     ('load-keeps-fresh', [(LOAD, '')], ['aging thrash:']),                               # 载入不清标记：旧条目一进来就当碰过
     ('no-new-round', [(RESET, '    g.st.epochs++;\n')], ['aging epoch:']),              # 全表碰过时不开新一轮：工作集换批后新配方互相挤
-    ('no-epoch-count', [(RESET, '    memset(g.fresh, 0, g.cap);\n')], ['epochs want']),  # 开了新一轮但不计数
-    ('select-inverted', [(SEL, '        uint32_t *best = !g.fresh[i] ? &hot : &cold;\n')], ['aging thrash:']),   # 先挑碰过的
+    ('no-epoch-count', [(RESET, '    for (uint32_t i = 0; i < g.cap; i++) g.hot[i].fresh = 0;\n')], ['epochs want']),  # 开了新一轮但不计数
+    ('select-inverted', [(SEL, '        uint32_t *best = !s->fresh ? &hot : &cold;\n')], ['aging thrash:']),   # 先挑碰过的
     ('no-fresh-preference', [(SEL, '        uint32_t *best = &cold;\n')],                                         # 去掉「先挑没碰过的」= 老规则：新配方被互相挤掉
      ['aging thrash: each of the', 'aging thrash: new recipe', 'aging touch:', 'aging epoch:', 'note/memo/chain want 23/14/0']),
-    ('uses-inverted', [(CMP, '        if (*best == UINT32_MAX || g.uses[i] > g.uses[*best] || (g.uses[i] == g.uses[*best] && g.seen[i] < g.seen[*best])) *best = i;\n')],
+    ('uses-inverted', [(CMP, '        if (!b || s->uses > b->uses || (s->uses == b->uses && s->seen < b->seen)) *best = i;\n')],
      ['aging thrash:']),                                                                  # 同一类里挑 uses 最大的
-    ('seen-only', [(CMP, '        if (*best == UINT32_MAX || g.seen[i] < g.seen[*best]) *best = i;\n')], ['aging epoch:']),    # 只看最近序号，不看 uses
-    ('tag-touch-not-fresh', [(TAG, '        g.uses[slot1 - 1]++; g.seen[slot1 - 1] = (uint32_t)++g.clock; g.recs[slot1 - 1].uses = g.uses[slot1 - 1]; g.heat_dirty = 1;\n        g.st.tag_hits++;\n')], ['不同']),   # 标签快路径不标碰过
+    ('seen-only', [(CMP, '        if (!b || s->seen < b->seen) *best = i;\n')], ['aging epoch:']),    # 只看最近序号，不看 uses
+    ('zero-generation-tag', [('    if (!gen || !slot1) return 0;', '    if (!slot1) return 0;')],
+     ['generation zero must miss an empty slot']),
+    ('tag-touch-not-fresh', [(TAG, '            s->uses++; s->seen = (uint32_t)++g.clock; g.heat_dirty = 1;\n            g.st.tag_hits++;\n')], ['不同']),   # 标签快路径不标碰过
 ]
 for name, edits, expects in cases:
     t = text
