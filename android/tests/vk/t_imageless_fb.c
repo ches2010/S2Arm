@@ -6,12 +6,21 @@
 #undef nvn_plat_flag
 #undef main
 
+#define S2A_FEEDBACK_OBSERVER_FB_ONLY
+#include "feedback_observer.h"
+#undef S2A_FEEDBACK_OBSERVER_FB_ONLY
+
 static int ordinary;
 static unsigned fb_creates, imageless_creates;
 static VkImageUsageFlags attachment_usage[9];
 static VkImageCreateFlags attachment_flags[9];
 static uint32_t attachment_formats[9], attachment_layers[9], attachment_count;
 static uint64_t signal_value;
+static pthread_mutex_t trace_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct observed_framebuffer trace_fbs[2];
+static VkImageView trace_begins[2];
+static unsigned trace_creates, trace_count;
+static int trace_on;
 
 int fixture_pending_fb(nvn_gpu_cmd cmd);
 unsigned fixture_pass_reopens(nvn_gpu_cmd cmd);
@@ -30,6 +39,13 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateFramebuffer(VkDevice dev, const Vk
                                                           const VkAllocationCallbacks *allocator, VkFramebuffer *out) {
     VkResult rc = __real_vkCreateFramebuffer(dev, ci, allocator, out);
     if (rc == VK_SUCCESS) {
+        pthread_mutex_lock(&trace_mu);
+        if (trace_on) {
+            CHECK(trace_creates < 2, "trace framebuffer capacity");
+            if (trace_creates < 2)
+                CHECK(observed_fb_create(&trace_fbs[trace_creates++], ci, *out), "observe framebuffer creation");
+        }
+        pthread_mutex_unlock(&trace_mu);
         fb_creates++;
         if (ci->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT_KHR) {
             imageless_creates++;
@@ -48,6 +64,28 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateFramebuffer(VkDevice dev, const Vk
         }
     }
     return rc;
+}
+
+extern __typeof__(vkCmdBeginRenderPass) __real_vkCmdBeginRenderPass;
+VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdBeginRenderPass(VkCommandBuffer cmd,
+                                                       const VkRenderPassBeginInfo *p, VkSubpassContents contents) {
+    pthread_mutex_lock(&trace_mu);
+    if (trace_on) {
+        unsigned f = 0;
+        while (f < trace_creates && trace_fbs[f].fb != p->framebuffer) f++;
+        const int known = f < trace_creates && observed_fb_begin(&trace_fbs[f], p);
+        CHECK(known && trace_fbs[f].n == 1 && trace_count < 2, "observe framebuffer begin");
+        if (known && trace_fbs[f].n == 1 && trace_count < 2) trace_begins[trace_count++] = trace_fbs[f].views[0];
+    }
+    pthread_mutex_unlock(&trace_mu);
+    __real_vkCmdBeginRenderPass(cmd, p, contents);
+}
+
+extern __typeof__(vkGetDeviceProcAddr) __real_vkGetDeviceProcAddr;
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice device, const char *name) {
+    PFN_vkVoidFunction result = __real_vkGetDeviceProcAddr(device, name);
+    if (result && !strcmp(name, "vkCmdBeginRenderPass")) return (PFN_vkVoidFunction)__wrap_vkCmdBeginRenderPass;
+    return result;
 }
 
 enum { IMAGE_W = 32, IMAGE_H = 24, MIP = 1, LAYER = 2, W = IMAGE_W >> MIP, H = IMAGE_H >> MIP,
@@ -84,6 +122,9 @@ static void check_views(void) {
     }
     nvn_gpu_cmd cmd = begin_cmd();
     const unsigned start = fb_creates, start_imageless = imageless_creates;
+    pthread_mutex_lock(&trace_mu);
+    trace_on = 1;
+    pthread_mutex_unlock(&trace_mu);
     for (unsigned i = 0; i < 2; i++) {
         nvn_gpu_pass_desc pass = {.w = W, .h = H, .layers = 1, .ncolor = 1};
         pass.color[0] = (nvn_gpu_att){.view = view[i], .load = NVN_GPU_LOAD_CLEAR, .store = NVN_GPU_STORE_STORE};
@@ -98,7 +139,14 @@ static void check_views(void) {
     CHECK(made == (ordinary ? 2u : 1u) && imageless == (ordinary ? 0u : 1u),
           "same-shape views share one imageless framebuffer");
     if (!ordinary && imageless) CHECK(attachment_layers[0] == 1, "single view exposes one layer from a four-layer image");
-    if (finish_cmd(cmd)) {
+    const int finished = finish_cmd(cmd);
+    pthread_mutex_lock(&trace_mu);
+    trace_on = 0;
+    if (finished)
+        CHECK(trace_count == 2 && trace_begins[0] && trace_begins[1] && trace_begins[0] != trace_begins[1],
+              "framebuffer observer sees both distinct begin attachments");
+    pthread_mutex_unlock(&trace_mu);
+    if (finished) {
         const uint8_t expected[2][4] = {{255, 0, 0, 255}, {0, 255, 0, 255}};
         unsigned bad = 0;
         for (unsigned i = 0; i < 2; i++)
@@ -274,6 +322,14 @@ int main(int argc, char **argv) {
            (unsigned long long)recorded);
     nvn_gpu_err err = {0};
     CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close imageless fixture: %s", err.why);
+    if (!g_fail) {
+        const int opened = open_backend();
+        CHECK(opened, "reopen backend for the C197 cache fixture");
+        if (opened) {
+            c197_pass_cache(!ordinary && g_dev.imageless_framebuffer_enabled);
+            CHECK(OK(nvn_gpu_close(5000000000ull, &err)), "close C197 cache fixture: %s", err.why);
+        }
+    }
     if (c201_open_backend()) {
         c201_fb_scan(0);
         c201_fb_scan(1);

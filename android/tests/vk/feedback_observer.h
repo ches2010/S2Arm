@@ -2,13 +2,47 @@
 // Copyright 2026 S2Arm contributors
 // Observe actual Vulkan resource identities. Names and types come from NDK 29;
 // no backend structs or invented Vulkan declarations are used here.
+struct observed_framebuffer {
+    VkFramebuffer fb;
+    VkImageView views[9];
+    unsigned n;
+    int imageless;
+};
+
+static inline int observed_fb_create(struct observed_framebuffer *f, const VkFramebufferCreateInfo *p,
+                                     VkFramebuffer handle) {
+    if (p->attachmentCount > 9) return 0;
+    *f = (struct observed_framebuffer){
+        .fb = handle, .n = p->attachmentCount,
+        .imageless = (p->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) != 0,
+    };
+    if (!f->imageless && f->n) {
+        if (!p->pAttachments) return 0;
+        memcpy(f->views, p->pAttachments, f->n * sizeof(VkImageView));
+    }
+    return 1;
+}
+
+static inline int observed_fb_begin(struct observed_framebuffer *f, const VkRenderPassBeginInfo *p) {
+    if (!f->imageless) return 1;
+    // A cached imageless handle can be opened against different views each time.
+    const VkBaseInStructure *node = p->pNext;
+    while (node && node->sType != VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO) node = node->pNext;
+    if (!node) return 0;
+    const VkRenderPassAttachmentBeginInfo *attachments = (const void *)node;
+    if (attachments->attachmentCount != f->n || (f->n && !attachments->pAttachments)) return 0;
+    if (f->n) memcpy(f->views, attachments->pAttachments, f->n * sizeof(VkImageView));
+    return 1;
+}
+
+#ifndef S2A_FEEDBACK_OBSERVER_FB_ONLY
 #include <pthread.h>
 #include <stdatomic.h>
 static pthread_mutex_t observed_mu = PTHREAD_MUTEX_INITIALIZER;
 #define OBS_REAL(f) extern __typeof__(f) __real_##f
 #define OBS_TYPE(f) _Static_assert(__builtin_types_compatible_p(__typeof__(&__wrap_##f), PFN_##f), #f " signature")
 static struct { VkImageView view; VkImage image; VkImageSubresourceRange range; unsigned char dead; } observed_views[256];   // dead：已销毁（同一个句柄重新创建时清零）
-static struct { VkFramebuffer fb; VkImageView views[9]; unsigned n; } observed_fbs[256];
+static struct observed_framebuffer observed_fbs[256];
 static struct { VkDescriptorSet set; VkImageView views[4][8]; } observed_sets[256];
 static unsigned observed_nv, observed_nf, observed_ns, observed_draws, observed_overlap, observed_copies;
 static unsigned observed_descriptor_writes;
@@ -52,13 +86,25 @@ OBS_REAL(vkCreateFramebuffer);
 VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateFramebuffer(VkDevice d,const VkFramebufferCreateInfo *p,const VkAllocationCallbacks *a,VkFramebuffer *f) {
     VkResult r=__real_vkCreateFramebuffer(d,p,a,f);
     pthread_mutex_lock(&observed_mu);
-    if(r==VK_SUCCESS){REQUIRE(p->attachmentCount<=9);unsigned i=0;while(i<observed_nf&&observed_fbs[i].fb!=*f)i++;if(i==observed_nf){REQUIRE(observed_nf<256);observed_nf++;}observed_fbs[i].fb=*f;observed_fbs[i].n=p->attachmentCount;memcpy(observed_fbs[i].views,p->pAttachments,p->attachmentCount*sizeof(VkImageView));}
+    if (r == VK_SUCCESS) {
+        unsigned i = 0;
+        while (i < observed_nf && observed_fbs[i].fb != *f) i++;
+        if (i == observed_nf) { REQUIRE(observed_nf < 256); observed_nf++; }
+        REQUIRE(observed_fb_create(&observed_fbs[i], p, *f));
+    }
     pthread_mutex_unlock(&observed_mu);return r;
 }
 OBS_TYPE(vkCreateFramebuffer);
 OBS_REAL(vkCmdBeginRenderPass);
 VKAPI_ATTR void VKAPI_CALL __wrap_vkCmdBeginRenderPass(VkCommandBuffer c,const VkRenderPassBeginInfo *p,VkSubpassContents s) {
-    observed_fb=p->framebuffer;if(observed_on_begin)observed_on_begin(p);__real_vkCmdBeginRenderPass(c,p,s);
+    pthread_mutex_lock(&observed_mu);
+    observed_fb = p->framebuffer;
+    unsigned f = 0;
+    while (f < observed_nf && observed_fbs[f].fb != observed_fb) f++;
+    if (f < observed_nf) REQUIRE(observed_fb_begin(&observed_fbs[f], p));
+    pthread_mutex_unlock(&observed_mu);
+    if (observed_on_begin) observed_on_begin(p);
+    __real_vkCmdBeginRenderPass(c, p, s);
 }
 OBS_TYPE(vkCmdBeginRenderPass);
 OBS_REAL(vkUpdateDescriptorSets);
@@ -141,3 +187,4 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL __wrap_vkGetDeviceProcAddr(VkDevice d,c
 OBS_TYPE(vkGetDeviceProcAddr);
 #undef OBS_REAL
 #undef OBS_TYPE
+#endif

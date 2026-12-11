@@ -50,7 +50,8 @@ int fixture_wsi_targets(nvn_gpu_tex first, nvn_gpu_tex second) {
 C
     cc -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -Wall -Wextra -Werror -Wno-unused-parameter \
         -ffunction-sections -fdata-sections -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "$bin.c" "${src[@]}" \
-        -Wl,--gc-sections -Wl,--wrap=vkCreateFramebuffer -lvulkan -lpthread -lm -o "$bin"
+        -Wl,--gc-sections -Wl,--wrap=vkCreateFramebuffer -Wl,--wrap=vkCmdBeginRenderPass \
+        -Wl,--wrap=vkGetDeviceProcAddr -lvulkan -lpthread -lm -o "$bin"
 }
 build "$out/test" "$repo/android/native/nvn/backend_vulkan.c"
 export VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD" VK_LAYER_PATH="$S2A_VK_LAYER_DIR"

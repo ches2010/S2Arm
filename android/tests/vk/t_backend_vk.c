@@ -7766,10 +7766,10 @@ static void c76_vs_only_depth(const char *dir) {
 // C77：颜色槽里有空位的通道（槽 0 没有附件、槽 1 有）。槽 1 清成蓝，片元着色器只写输出 1（绿），整屏画一笔。
 // 期望（手算）：槽 1 的图整屏绿。空位没处理对的话：通道 / 管线建不出来（提交失败），或者写到别处、槽 1 仍是蓝。
 // C78：颜色写掩码为 0 的绘制一个通道都不写。同一张图清成蓝后，用写掩码 0 的管线整屏画绿。期望：仍然整屏蓝。
-// C197：通道对象缓存。同一组目标反复开通道，渲染通道对象和帧缓冲只建一次；视图销毁后帧缓冲作废、换新视图再开要重建一个，
-// 渲染通道对象（只看附件描述）不重建。期望的次数按「开了几次、目标变没变」数出来，不看实现。
+// C197：同一组目标反复开通道，渲染通道对象和帧缓冲只建一次。换同规格视图后，
+// 普通 framebuffer 需要重建，imageless framebuffer 可继续复用；两种方式都应写到实际附件。
 uint64_t nvn_vk_dbg_created(int which);
-static void c197_pass_cache(void) {
+static void c197_pass_cache(int imageless) {
     nvn_gpu_err e; nvn_gpu_rc r;
     nvn_gpu_tex out = make_tex(64, 64, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER | NVN_GPU_TEX_SAMPLED);
     nvn_gpu_view ov = make_view(out);
@@ -7802,8 +7802,13 @@ static void c197_pass_cache(void) {
     nvn_gpu_copy_tex_buf(c, out, 0, 0, NULL, rb, 0, 64 * 4, 64 * 64 * 4);
     r = nvn_gpu_cmd_commit(c, 199, on_done, NULL, &e); CHECK(OK(r), "C197 commit 3：%d %s", r.code, e.why);
     r = nvn_gpu_fence_wait(199, S2A_TEST_FENCE_NS, &e); CHECK(OK(r), "C197 wait 3：%d %s", r.code, e.why);
-    CHECK(nvn_vk_dbg_created(0) == rp1 && nvn_vk_dbg_created(1) - fb0 == 2, "C197 旧视图销毁、换新视图再开：期望渲染通道不再新建、帧缓冲 2 → %llu、%llu",
-          (unsigned long long)(nvn_vk_dbg_created(0) - rp0), (unsigned long long)(nvn_vk_dbg_created(1) - fb0));
+    const uint64_t want_fbs = imageless ? 1 : 2;
+    const uint64_t actual_fbs = nvn_vk_dbg_created(1) - fb0;
+    CHECK(nvn_vk_dbg_created(0) == rp1 && actual_fbs == want_fbs,
+          "C197 换同规格视图：渲染通道复用，帧缓冲新建期望 %llu → %llu",
+          (unsigned long long)want_fbs, (unsigned long long)actual_fbs);
+    printf("FB C197 imageless=%d framebuffer expected=%llu actual=%llu\n",
+           imageless, (unsigned long long)want_fbs, (unsigned long long)actual_fbs);
     expect_rect(buf_cpu(rb), 0, 0, 64, 64, 0, 0, 255, "C197 新视图的帧缓冲清成蓝");
     nvn_gpu_view_release(ov2); nvn_gpu_tex_release(out);
 }
@@ -13043,7 +13048,7 @@ int main(int argc, char **argv) {
     cube_array_one_face();
     CHECK(OK(nvn_gpu_close(5000000000ull, &e18)), "cube-array view close：%d %s", e18.rc.code, e18.why);
     if (!open_backend()) return 1;   // C197 自己一个会话：围栏号从这里重新算，和前后用例不相干
-    c197_pass_cache();
+    c197_pass_cache(g_dev.imageless_framebuffer_enabled && nvn_plat_flag("nvk_imageless_fb", 1));
     CHECK(OK(nvn_gpu_close(5000000000ull, &e18)), "C197 close：%d %s", e18.rc.code, e18.why);
     if (!open_backend()) return 1;   // C61s 自己一个会话：围栏号从 1 起，不穿插在主会话 C61（108）/ C62（109）之间
     c61s_storage_srgb_alias(argv[1]);
