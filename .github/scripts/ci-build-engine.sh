@@ -61,13 +61,19 @@ AUDIO_A=$(find "$OUT/audio" -name 'libs2arm_ohaudio.a' -print -quit)
 
 step '4/5 NativeAOT 发布（linux-musl-arm64，.NET10，S2ALinkInputs 由 csproj 写出）'
 AOT="$OUT/aot"; LINK_INPUTS="$OUT/aot-link-inputs.txt"
+# NativeLib=Shared 会让 SDK 用宿主 clang 自己链 linux-musl-arm64 的 S2A.Ohos.so——glibc 宿主链不了
+# musl OHOS 目标，而且这一步不属于我们的构建（真实链接由 link_engine.py 用 OHOS 工具链 + version
+# script 完成；上游 README「最终链接未验」正指这里）。改 Static：SDK 只做 ar -crs 归档（宿主 ar 与
+# 目标架构无关），ILC 的 --nativelib 语义与产物 S2A.Ohos.o 不变；IlcExportUnmanagedEntrypoints 显式
+# 保持 Shared 缺省的 true；SDK 的 strip 关掉（最终 .so 由 link_engine 用 OHOS llvm-strip 出）。
 dotnet publish ohos/cs/S2A.Ohos.csproj -r linux-musl-arm64 -c Release \
   -o "$AOT" -p:S2ALinkInputs="$LINK_INPUTS" --nologo \
+  -p:NativeLib=Static -p:IlcExportUnmanagedEntrypoints=true -p:StripSymbols=false \
   || die 'dotnet publish 失败：读上面第一个 error（上游同样把全量 NativeAOT 标为未验）'
-AOT_OBJ=$(find "$AOT" -name 'S2A.Ohos.o' -print -quit)
+AOT_OBJ=$(find "$AOT" "$REPO/ohos/cs/obj" -path '*linux-musl-arm64/native/S2A.Ohos.o' -print -quit 2>/dev/null || true)
 if [ -z "$AOT_OBJ" ]; then
-  printf 'publish 目录里的 .o：\n' >&2
-  find "$AOT" -name '*.o' -exec basename {} \; >&2 || true
+  printf 'publish 目录与 obj 里的 .o：\n' >&2
+  find "$AOT" "$REPO/ohos/cs/obj" -name '*.o' -exec basename {} \; 2>/dev/null >&2 || true
   die '找不到 S2A.Ohos.o'
 fi
 if [ ! -s "$LINK_INPUTS" ]; then
