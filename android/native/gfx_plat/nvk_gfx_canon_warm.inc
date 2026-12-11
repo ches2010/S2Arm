@@ -438,14 +438,11 @@ void nvk_gfx_warm_persist(struct nvk_gfx_warm_plan *p) {
         p->requested = 1;
         nvn_gpu_vk_pipe_cache_flush(now_ns() + 250000000ull);
     }
-    struct nvk_driver_cache_status cache = {0};
-    if (canon_stopping(p) || !nvn_gpu_vk_pipe_cache_status(&cache, 0) ||
-        !lp_warm_receipt_covers(&cache, p->before.epoch, p->generation))
-        return;
-    const int stored = s2a_program_cache_store(p->mark_dir, p->mark, cache.saved_digest,
-                                               sizeof cache.saved_digest, NULL, 0) == 0;
+    if (canon_stopping(p)) return;
+    const int stored = lp_warm_mark_store(p->mark_dir, p->mark, p->before.epoch, p->generation);
+    if (!stored) return;
     p->mark_dir[0] = 0;
-    nvn_plat_log(stored ? NVN_PLAT_LOG_INFO : NVN_PLAT_LOG_WARN, "warm",
-                 stored ? "libpack_gfx_canon complete=1 source=committed_driver_cache"
+    nvn_plat_log(stored > 0 ? NVN_PLAT_LOG_INFO : NVN_PLAT_LOG_WARN, "warm",
+                 stored > 0 ? "libpack_gfx_canon complete=1 source=committed_driver_cache"
                         : "libpack_gfx_canon complete=0 reason=marker_write_failed");
 }

@@ -79,8 +79,13 @@ int main(void) {
     size_t raw_bytes = f ? fread(raw, 1, (size_t)file_size(path), f) : 0;
     if (f) fclose(f);
     CHECK(raw_bytes == (size_t)file_size(path), "read raw file");
+    uint8_t expected_digest[32];
+    memcpy(expected_digest, raw + 16, sizeof expected_digest);
+    CHECK(nvk_driver_cache_matches(dir, uuid_a, sizeof payload2, expected_digest), "match trusted complete snapshot");
+    CHECK(!nvk_driver_cache_matches(dir, uuid_b, sizeof payload2, expected_digest), "cannot match missing other UUID");
     raw[raw_bytes - 1] ^= 0xFF;
     CHECK(write_raw(path, raw, raw_bytes) == 0, "write corrupt payload");
+    CHECK(!nvk_driver_cache_matches(dir, uuid_a, sizeof payload2, expected_digest), "matching header cannot prove damaged payload");
     got = NULL;
     CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, NULL, why, sizeof why) < 0 && !got, "corrupt payload rejected");
 
@@ -104,6 +109,7 @@ int main(void) {
 
     // 短文件（只剩头）。
     CHECK(write_raw(path, raw, 48) == 0, "write short file");
+    CHECK(!nvk_driver_cache_matches(dir, uuid_a, sizeof payload2, expected_digest), "cannot match truncated snapshot");
     CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, NULL, why, sizeof why) < 0, "short file rejected");
 
     // 空/超限写拒绝。
@@ -112,6 +118,7 @@ int main(void) {
 
     // 只改部分标志（不改 payload）：读端不得误认证完整快照。
     CHECK(nvk_driver_cache_write(dir, uuid_a, payload2, sizeof payload2, 1, why, sizeof why) == 0, "write partial");
+    CHECK(!nvk_driver_cache_matches(dir, uuid_a, sizeof payload2, expected_digest), "cannot match partial form of the same payload");
     CHECK(nvk_driver_cache_read(dir, uuid_a, &got, &got_bytes, &partial, why, sizeof why) == 0 &&
           partial == 1 && got_bytes == sizeof payload2 && !memcmp(got, payload2, got_bytes), "read partial");
     free(got);

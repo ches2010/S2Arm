@@ -12,7 +12,7 @@
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 mode=${1:-}
-case "$mode" in ''|--negative-mask-double|--negative-mask-half|--negative-window|--negative-cs-gate|--negative-canon-generation|--negative-canon-digest|--negative-canon-epoch|--negative-canon-clip|--negative-canon-remap|--negative-canon-nan|--negative-canon-source|--negative-canon-recipe-failed|--negative-canon-drop) ;; *) exit 64 ;; esac
+case "$mode" in ''|--negative-mask-double|--negative-mask-half|--negative-window|--negative-cs-gate|--negative-canon-generation|--negative-canon-digest|--negative-canon-epoch|--negative-canon-clip|--negative-canon-remap|--negative-canon-nan|--negative-canon-source|--negative-canon-recipe-failed|--negative-canon-drop|--negative-marker-renew|--negative-marker-continuity) ;; *) exit 64 ;; esac
 stages="${S2A_SSBO_WINDOW_STAGES:-$repo/build/libpack-ssbo-window/stages}"
 [ -f "${stages}/window_vs.key" ] || { echo "【红】缺宿主出料 ${stages}（见本脚本文件头）" >&2; exit 2; }
 out="$repo/build/vk-libpack-ssbo-window"
@@ -50,11 +50,19 @@ if mode == '--negative-canon-generation':
     before, after = 'cache->committed >= generation', '1'
 elif mode == '--negative-canon-digest':
     path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'
-    before, after = '!memcmp(payload, before->saved_digest, n)', '1'
+    before, after = '!memcmp(payload, current.saved_digest, n)', '1'
+elif mode == '--negative-canon-epoch':
+    path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'
+    before, after = 'lp_warm_receipt_covers(&cache, epoch, generation)', 'lp_warm_receipt_covers(&cache, cache.epoch, generation)'
+elif mode == '--negative-marker-renew':
+    path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'
+    before, after = 'if (!previous) return;', 'if (1) return;'
+elif mode == '--negative-marker-continuity':
+    path, name = repo / 'android/native/nvn/backend_vulkan.c', 'backend_vulkan_mutant.c'
+    before, after = 'continued = nvk_driver_cache_matches(job->dir, job->uuid, previous_size, previous);', 'continued = 1;'
 elif mode.startswith('--negative-canon-'):
     path, name = repo / 'android/native/gfx_plat/nvk_gfx_canon_warm.inc', 'nvk_gfx_canon_warm.inc'
     before, after = {
-        '--negative-canon-epoch': ('p->before.epoch, p->generation)', 'cache.epoch, p->generation)'),
         '--negative-canon-clip': ('desc.clip_neg1 = (uint8_t)dcc;', 'desc.clip_neg1 = 0;'),
         '--negative-canon-remap': ('.zremap = !dcc,', '.zremap = 0,'),
         '--negative-canon-nan': ('desc.color.blend_en = 1;', 'desc.color.blend_en = 0;'),
@@ -80,13 +88,18 @@ s = path.read_text()
 assert s.count(before) == 1, 'mutation anchor changed: ' + mode
 (out / name).write_text(s.replace(before, after))
 PY
-    case "$mode" in --negative-window) src[1]="$mutant_dir/rp_draw_mutant.c" ;; --negative-cs-gate|--negative-canon-generation|--negative-canon-digest|--negative-canon-*) src[5]="$mutant_dir/nvk_shader_mutant.c" ;; *) src[7]="$mutant_dir/libpack_mutant.c" ;; esac
+    case "$mode" in
+        --negative-window) src[1]="$mutant_dir/rp_draw_mutant.c" ;;
+        --negative-cs-gate|--negative-canon-*|--negative-marker-renew) src[5]="$mutant_dir/nvk_shader_mutant.c" ;;
+        --negative-marker-continuity) src[8]="$mutant_dir/backend_vulkan_mutant.c" ;;
+        *) src[7]="$mutant_dir/libpack_mutant.c" ;;
+    esac
     binary="$out/test-${mode#--}"; log="$out/${mode#--}.log"
 fi
 cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -ffunction-sections -fdata-sections \
     -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" -Wl,--gc-sections -Wl,--wrap=nvn_gpu_vk_pipe_cache_status -Wl,--wrap=nvn_gpu_vk_pipe_cache_flush \
     -Wl,--wrap=vkCreateGraphicsPipelines -Wl,--wrap=vkDestroyPipeline -Wl,--wrap=vkCreatePipelineCache \
-    -Wl,--wrap=vkCreateRenderPass -lvulkan -lpthread -lm -o "$binary"
+    -Wl,--wrap=vkGetPipelineCacheData -Wl,--wrap=vkCreateRenderPass -lvulkan -lpthread -lm -o "$binary"
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD"
 export VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
 unset VK_LAYER_ENABLES
@@ -97,16 +110,21 @@ printf '%s\n' '{"source":"probe","gs_occlusion":"supported"}' > "$out/gs-probe-r
 export S2A_CAPPROBE_RESULT="$out/gs-probe-result.json"
 run_fixture() {
     rc=0
-    S2A_TEST_CANON_DCC="$1" timeout 600 "$binary" "$out/shaders" "$stages" \
+    S2A_TEST_CANON_DCC="$1" S2A_TEST_DRIVER_MARKERS_ONLY="${2:-}" timeout 600 "$binary" "$out/shaders" "$stages" \
         "$repo/graphics/nvn/games/01006F8002326000/pso_manifest.tsv" > "$log" 2>&1 || rc=$?
 }
 if [ -n "$mode" ]; then
     case "$mode" in
         --negative-canon-remap|--negative-canon-drop) run_fixture 0 ;;
+        --negative-marker-*) run_fixture 1 1 ;;
         *) run_fixture 1 ;;
     esac
     # 撤改后必须红在字节断言上（不是编译 / 设备 / 校验层错），而且不能全红：对齐且余数 0 的用例里错掩码仍可能碰巧对，所以只要求有断言红
-    if [ "$mode" = --negative-canon-generation ]; then
+    if [ "$mode" = --negative-marker-renew ]; then
+        pat='FAIL .*: driver marker growth survives a fresh Warm2 process'; what='续签后的跨进程热启'
+    elif [ "$mode" = --negative-marker-continuity ]; then
+        pat='FAIL .*: driver marker replaced blob followed by a same-session save: Canon rewarms'; what='外部替换使续签失效'
+    elif [ "$mode" = --negative-canon-generation ]; then
         pat='FAIL .*: graphics Canon no marker for uncommitted generation'; what='缓存落盘代际'
     elif [ "$mode" = --negative-canon-digest ]; then
         pat='FAIL .*: graphics Canon rejects a changed cache digest'; what='驱动缓存摘要'
@@ -138,18 +156,30 @@ if [ -n "$mode" ]; then
     exit 0
 fi
 for dcc in 1 0; do
-    log="$out/run-dcc-$dcc.log"
-    run_fixture "$dcc"
+    if [ "${S2A_TEST_DRIVER_MARKERS_ONLY:-}" != 1 ]; then
+        log="$out/run-dcc-$dcc.log"
+        run_fixture "$dcc"
+        cat "$log"
+        if [ "$rc" != 0 ] || ! grep -q 'device: llvmpipe' "$log" ||
+            ! grep -q 'libpack SSBO window: failures=0' "$log" || grep -qE "$validation_diagnostic" "$log"; then
+            echo "【红】LibPack 回放或 Vulkan 校验失败（DCC=${dcc}）" >&2
+            exit 1
+        fi
+    fi
+    log="$out/markers-dcc-$dcc.log"
+    run_fixture "$dcc" 1
     cat "$log"
     if [ "$rc" != 0 ] || ! grep -q 'device: llvmpipe' "$log" ||
-        ! grep -q 'libpack SSBO window: failures=0' "$log" || grep -qE "$validation_diagnostic" "$log"; then
-        echo "【红】LibPack 回放或 Vulkan 校验失败（DCC=${dcc}）" >&2
+        ! grep -q 'driver marker fixture: failures=0' "$log" || grep -qE "$validation_diagnostic" "$log"; then
+        echo "【红】Canon 续签或 Vulkan 校验失败（DCC=${dcc}）" >&2
         exit 1
     fi
 done
+echo '【绿】Canon 驱动缓存续签：两档 DCC 的 Warm2/Warm3 都命中回执，五种无效缓存都重跑，VVL + SyncVal 0 错 0 告警'
+if [ "${S2A_TEST_DRIVER_MARKERS_ONLY:-}" = 1 ]; then exit 0; fi
 echo '【绿】LibPack 存储缓冲窗口：VS、FS、GS、CS 各 12 档，逐字节读回与手算一致，GS 覆盖点、线、三角，CS 覆盖原子加及旧值，旧库只支持对齐绑定，VVL + SyncVal 0 错 0 告警'
 echo '【负对照开始】'
-for mutant in mask-double mask-half window cs-gate canon-generation canon-digest canon-epoch canon-clip canon-remap canon-nan canon-source canon-recipe-failed canon-drop; do
+for mutant in mask-double mask-half window cs-gate canon-generation canon-digest canon-epoch canon-clip canon-remap canon-nan canon-source canon-recipe-failed canon-drop marker-renew marker-continuity; do
     if ! bash "$0" "--negative-$mutant"; then
         echo '【负对照结束】'
         echo "【红】LibPack 存储缓冲窗口负对照失败：$mutant" >&2

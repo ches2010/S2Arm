@@ -34,6 +34,7 @@
 #include "direct/libpack_vk.h"
 #include "nvn_vk_gfx_warm.h"
 #include "nvn_vk_driver_cache.h"
+#include "nvk_session.h"
 #include "nvk_gfx_canon_recipe.h"
 #include <stdalign.h>
 #include <sys/stat.h>
@@ -42,6 +43,8 @@ void rp_buf_reset(void);
 
 static int compile_calls;
 static const char *case_dir;
+static const char *roll_cache_dir;
+static unsigned roll_committed, roll_reused;
 static prog_t guest_program; static uint8_t guest_keys[6][8], guest_stages[6];
 static p_set_rt target; static tex_t target_tex; static nvn_gpu_view target_view; static nvn_gpu_tex target_tex_backend;
 static nvn_gpu_cmd active; static uint64_t serial_no = 1;
@@ -255,6 +258,7 @@ static void make_library(const char *tag, const struct vsrc *v, int variant, int
 static int open_session(const char *tag, uint32_t dev_align, uint32_t prof_align) {
     g_dev.properties.limits.minStorageBufferOffsetAlignment = dev_align; profile_align = prof_align;
     memset(&g_desc, 0, sizeof g_desc); g_desc.host_device = &g_dev; g_desc.app_label = "libpack-ssbo-window";
+    g_desc.cache_dir = roll_cache_dir;
     const int opened = open_backend(); CHECK(opened, "%s: backend open", tag); if (!opened) return 0;
     nvn_gpu_tex tex = make_tex(4, 4, NVN_FORMAT_RGBA8, NVN_GPU_TEX_RENDER); target_view = make_view(tex); target_tex_backend = tex;
     memset(&target_tex, 0, sizeof target_tex); target_tex.d.target = NVN_TEXTURE_TARGET_2D; target_tex.d.format = NVN_FORMAT_RGBA8;
@@ -512,6 +516,10 @@ VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateRenderPass(VkDevice device, const 
     return result;
 }
 void nvn_plat_log(int level, const char *cls, const char *message) {
+    if (roll_cache_dir && !strcmp(cls, "warm")) {
+        if (!strcmp(message, "libpack_gfx_canon complete=1 source=committed_driver_cache")) roll_committed++;
+        if (!strcmp(message, "libpack_gfx_canon complete=1 source=driver_cache built=0")) roll_reused++;
+    }
     if (!strcmp(message, "libpack_gfx_canon skipped=no_shader_pairs_or_manifest candidates=0")) canon_skipped_old++;
     if (canon_capture && !strncmp(message, "libpack_gfx_canon warm ", 22)) {
         const char *p = strstr(message, " zremap=");
@@ -977,8 +985,165 @@ done:
     close_session("graphics Canon recipes");
 }
 
+static void roll_expect_cold(const char *arm) {
+    if (!open_session(arm, 16, 16)) return;
+    CHECK(!nvk_shader_open(), "%s: shader admission", arm);
+    struct nvk_gfx_warm_plan *canon = NULL;
+    CHECK(nvk_gfx_warm_begin(&canon, canon_test_stopping, NULL) == 1 && canon, "%s: Canon rewarms", arm);
+    nvk_gfx_warm_end(canon);
+    nvk_shader_stop();
+    close_session(arm);
+}
+
+static struct c89_st roll_append_graphics(const char *shader_dir, size_t growth) {
+    nvn_gpu_shader vs = NULL, fs = NULL;
+    void *vm = NULL, *fm = NULL;
+    g_plc_extra = growth;
+    const struct c89_st counts = c89_stats();
+    CHECK(load_shader_pair(shader_dir, "libpack_full.vert", "libpack_window.frag", NULL, NULL, &vs, &fs, &vm, &fm),
+          "driver marker gameplay pipeline shaders");
+    if (vs && fs) c89_more_pipes_with(vs, fs, 1, 1, 4, 0);
+    if (vs) nvn_gpu_shader_release(vs);
+    if (fs) nvn_gpu_shader_release(fs);
+    free(vm);
+    free(fm);
+    const struct c89_st saved = c89_wait_done(&counts, 1, 4000);
+    CHECK(saved.ok == counts.ok + 1, "driver marker gameplay save succeeded");
+    return saved;
+}
+
+static void roll_warm2(const char *cache, int grow) {
+    roll_cache_dir = cache;
+    g_plc_strip_tail = 1;
+    g_plc_extra = grow ? C89_X2 : C89_X3;
+    if (grow) {
+        g_plc_thr_new = 1;
+        g_plc_thr_every_ms = g_plc_thr_first_ms = 0;
+    }
+    if (!open_session("driver marker Warm2", 16, 16)) return;
+    CHECK(!nvk_shader_open(), "driver marker Warm2 shader admission");
+    const unsigned pipelines = g_plc_rec.gp;
+    struct nvk_gfx_warm_plan *plan = NULL;
+    CHECK(nvk_gfx_warm_begin(&plan, canon_test_stopping, NULL) == 0 && !plan &&
+          roll_reused == 1 && g_plc_rec.gp == pipelines,
+          "driver marker warm restart uses the Canon receipt without building a pipeline");
+    nvk_gfx_warm_end(plan);
+    if (grow && !g_fail) (void)roll_append_graphics(case_dir, C89_X3);
+    nvk_shader_stop();
+    close_session("driver marker warm restart");
+    printf("driver marker %s fresh process: Canon receipts=%u/1\n", grow ? "Warm2" : "Warm3", roll_reused);
+}
+
+static int roll_restart(char **argv, const char *cache, const char *phase) {
+    fflush(stdout);
+    const pid_t child = fork();
+    if (!child) {
+        execl(argv[0], argv[0], argv[1], argv[2], argv[3], cache, phase, (char *)NULL);
+        _exit(127);
+    }
+    int status = 0;
+    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status);
+}
+
+// Exercise the real writer, file codec and Canon entry point. lavapipe normally serializes
+// just its header, so the Vulkan wrapper adds a synthetic tail to model cache growth.
+static void test_driver_marker_roll(char **argv) {
+    const char *original_dir = case_dir;
+    char tmp[1024], cache[1100], root_file[1200], name[NVK_DRIVER_CACHE_NAME], path[1200];
+    snprintf(tmp, sizeof tmp, "%s/driver-marker-XXXXXX", case_dir);
+    if (!mkdtemp(tmp)) { CHECK(0, "driver marker scratch directory"); return; }
+    case_dir = tmp;
+    snprintf(cache, sizeof cache, "%s/cache", tmp);
+    roll_cache_dir = cache;
+    g_plc_strip_tail = 1;
+    g_plc_extra = C89_X1;
+    g_plc_thr_new = 1;
+    g_plc_thr_every_ms = g_plc_thr_first_ms = 0;
+    char json[] = "{\"stage\":\"vs\",\"dm_ctl\":\"0000000000000003\",\"bindings\":[],\"vertex_inputs\":[]}";
+    const struct vsrc trivial = {.json = json, .spv = vs_triv_spv, .spv_n = vs_triv_n, .key = "0000000000000003"};
+    make_library("sha256-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", &trivial, V_CANON_FIXTURE, -1);
+    CHECK(mkdir(cache, 0700) == 0 && setenv("S2A_DIRECT_CACHE_DIR", cache, 1) == 0, "driver marker private cache");
+    snprintf(root_file, sizeof root_file, "%s/shaders/direct/shader_pairs.tsv", getenv("S2A_SHADER_REVISION_ROOT"));
+    FILE *pairs = fopen(root_file, "w");
+    CHECK(pairs, "driver marker writes one Canon pair");
+    if (!pairs) return;
+    for (int i = 0; i < 8; ++i) fprintf(pairs, "%02x", guest_keys[0][i]);
+    fputc('\t', pairs);
+    for (int i = 0; i < 8; ++i) fprintf(pairs, "%02x", guest_keys[1][i]);
+    fputc('\n', pairs);
+    fclose(pairs);
+    if (!open_session("driver marker Cold1", 16, 16)) return;
+    CHECK(!nvk_shader_open(), "driver marker Cold1 shader admission");
+    struct nvk_gfx_warm_plan *plan = NULL;
+    const int count = nvk_gfx_warm_begin(&plan, canon_test_stopping, NULL);
+    CHECK(count == 1 && plan, "driver marker Cold1 prepares one Canon pair");
+    if (count == 1 && plan) {
+        nvk_gfx_warm_build(plan, 0);
+        nvk_gfx_warm_finished(plan);
+        for (int i = 0; i < 2500 && !roll_committed; ++i) {
+            nvk_gfx_warm_persist(plan);
+            if (!roll_committed) c89_sleep_ms(2);
+        }
+    }
+    nvk_gfx_warm_end(plan);
+    CHECK(roll_committed == 1, "driver marker Cold1 publishes the Canon receipt");
+    struct nvk_driver_cache_status first = {0}, later = {0};
+    CHECK(nvn_gpu_vk_pipe_cache_status(&first, 0) && nvk_driver_cache_blob_complete(&first),
+          "driver marker Cold1 wrote a complete cache");
+    (void)roll_append_graphics(original_dir, C89_X2);
+    CHECK(nvn_gpu_vk_pipe_cache_status(&later, 0) && later.saved_bytes > first.saved_bytes &&
+          later.committed > first.committed && memcmp(first.saved_digest, later.saved_digest, sizeof later.saved_digest),
+          "driver marker gameplay save grew the complete blob and changed its digest");
+    nvk_shader_stop();
+    close_session("driver marker Cold1");
+
+    const int warm2 = roll_restart(argv, cache, "grow");
+    CHECK(warm2, "driver marker growth survives a fresh Warm2 process");
+    if (warm2) CHECK(roll_restart(argv, cache, "check"), "driver marker renewal survives a further warm-process save");
+
+    CHECK(!nvk_driver_cache_name(later.uuid, name), "driver marker file name");
+    snprintf(path, sizeof path, "%s/%s", cache, name);
+    void *blob = NULL;
+    size_t size = 0;
+    CHECK(!nvk_driver_cache_read(cache, later.uuid, &blob, &size, NULL, NULL, 0) &&
+          size > NVK_PIPELINE_CACHE_HEADER_BYTES, "driver marker read complete fixture blob");
+    if (blob && size > NVK_PIPELINE_CACHE_HEADER_BYTES) {
+        g_plc_extra = C89_X3;
+        CHECK(!nvk_driver_cache_write(cache, later.uuid, blob, size, 1, NULL, 0), "driver marker writes partial snapshot");
+        roll_expect_cold("driver marker partial blob");
+        CHECK(!nvk_driver_cache_write(cache, later.uuid, blob, size - 1, 0, NULL, 0), "driver marker writes smaller snapshot");
+        roll_expect_cold("driver marker smaller blob");
+        CHECK(!nvk_driver_cache_write(cache, later.uuid, blob, size, 0, NULL, 0), "driver marker restores complete snapshot");
+        if (open_session("driver marker live replacement", 16, 16)) {
+            CHECK(!nvk_shader_open(), "driver marker live replacement admission");
+            struct nvk_gfx_warm_plan *canon = NULL;
+            CHECK(!nvk_gfx_warm_begin(&canon, canon_test_stopping, NULL) && !canon, "driver marker adopts warm Canon receipt");
+            nvk_gfx_warm_end(canon);
+            ((uint8_t *)blob)[size - 1] ^= 0x55;
+            CHECK(!nvk_driver_cache_write(cache, later.uuid, blob, size, 0, NULL, 0), "driver marker writes same-size replacement while live");
+            (void)roll_append_graphics(original_dir, C89_X3 + C89_X1);
+            nvk_shader_stop();
+            close_session("driver marker live replacement");
+            roll_expect_cold("driver marker replaced blob followed by a same-session save");
+        }
+        CHECK(truncate(path, 64) == 0, "driver marker truncates fixture blob");
+        roll_expect_cold("driver marker truncated blob");
+        CHECK(unlink(path) == 0, "driver marker removes fixture blob");
+        roll_expect_cold("driver marker removed blob");
+    }
+    free(blob);
+    g_plc_extra = 0;
+    g_plc_strip_tail = 0;
+    g_plc_thr_new = g_plc_thr_first_ms = g_plc_thr_every_ms = -1;
+    roll_cache_dir = NULL;
+    case_dir = original_dir;
+    unsetenv("S2A_DIRECT_CACHE_DIR");
+    printf("driver marker roll-forward: %zu -> %zu bytes, negatives partial/smaller/live-replacement/truncated/removed\n",
+           first.saved_bytes, later.saved_bytes);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 4) return 2;
+    if (argc != 4 && argc != 6) return 2;
     case_dir = argv[1];
     char path[1100];
     if (load_vsrc(&syn, argv[2], "window_vs.key", "_b")) { fprintf(stderr, "stages: window_vs.key / _b.json / _b.spv missing in %s\n", argv[2]); return 2; }
@@ -1020,6 +1185,15 @@ int main(int argc, char **argv) {
     const uint32_t real_align = (uint32_t)g_dev.properties.limits.minStorageBufferOffsetAlignment;
     printf("real minStorageBufferOffsetAlignment=%u\n", real_align);
     if (real_align > 16) { fprintf(stderr, "FAIL: fixture expects the base device to report 16, got %u\n", real_align); return 2; }
+
+    const char *markers_only = getenv("S2A_TEST_DRIVER_MARKERS_ONLY");
+    if (argc == 6 || (markers_only && *markers_only)) {
+        if (argc == 6) roll_warm2(argv[4], !strcmp(argv[5], "grow"));
+        else test_driver_marker_roll(argv);
+        s2a_vk_device_destroy(&g_dev, 1);
+        printf("driver marker fixture: failures=%d\n", g_fail);
+        return !!g_fail;
+    }
 
     // 正：三档对齐 × 四种余数：库命中、不现编、画一笔、客体字节与手算期望逐字节相同
     static const uint32_t tiers[3] = {16, 64, 256};

@@ -4090,20 +4090,100 @@ static void lp_warm_marker(char dir[512], uint8_t mark[32], const char *root,
     s2a_sha256_final(&sha, mark);
 }
 
-static int lp_warm_mark_hit(const char *dir, const uint8_t mark[32], const struct nvk_driver_cache_status *before) {
-    if (!dir[0] || !nvk_driver_cache_loaded_complete(before))
-        return 0;
+struct lp_warm_attested {
+    char dir[512];
+    uint8_t key[32], digest[32];
+    uint64_t epoch, generation;
+};
+
+// Completion publication and writer renewal share one owner. Neither takes the
+// backend cache lock across file I/O. Entries own their paths beyond plan teardown.
+static pthread_mutex_t g_lp_warm_marks_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct lp_warm_attested g_lp_warm_mark;
+static uint64_t g_lp_warm_broken_epoch;
+
+static void lp_warm_remember_locked(const char *dir,
+                                    const uint8_t key[32], const struct nvk_driver_cache_status *cache,
+                                    uint64_t generation) {
+    struct lp_warm_attested *m = &g_lp_warm_mark;
+    memcpy(m->key, key, sizeof m->key);
+    memcpy(m->digest, cache->saved_digest, sizeof m->digest);
+    snprintf(m->dir, sizeof m->dir, "%s", dir);
+    m->epoch = cache->epoch;
+    m->generation = generation;
+}
+
+static int lp_warm_mark_hit(const char *dir,
+                            const uint8_t mark[32], const struct nvk_driver_cache_status *before) {
+    if (!dir[0] || !nvk_driver_cache_loaded_complete(before)) return 0;
+    pthread_mutex_lock(&g_lp_warm_marks_mu);
+    struct nvk_driver_cache_status current = {0};
     uint8_t *payload = NULL;
     size_t n = 0;
-    const int found = !s2a_program_cache_load(dir, mark, &payload, &n, NULL, NULL, 0);
-    const int same = found && n == sizeof before->saved_digest && !memcmp(payload, before->saved_digest, n);
+    const int same = before->epoch != g_lp_warm_broken_epoch &&
+        nvn_gpu_vk_pipe_cache_status(&current, 0) && current.epoch == before->epoch &&
+        nvk_driver_cache_loaded_complete(&current) &&
+        !s2a_program_cache_load(dir, mark, &payload, &n, NULL, NULL, 0) &&
+        n == sizeof current.saved_digest && !memcmp(payload, current.saved_digest, n);
+    if (same) lp_warm_remember_locked(dir, mark, &current, 0);
     free(payload);
+    pthread_mutex_unlock(&g_lp_warm_marks_mu);
     return same;
 }
 
 static int lp_warm_receipt_covers(const struct nvk_driver_cache_status *cache, uint64_t epoch,
                                   uint64_t generation) {
-    return cache->epoch == epoch && cache->committed >= generation && nvk_driver_cache_blob_complete(cache);
+    return cache->epoch == epoch && !cache->saving && cache->committed >= generation &&
+           nvk_driver_cache_blob_complete(cache);
+}
+
+// 0 = no receipt yet, 1 = published, -1 = attempted and could not write.
+static int lp_warm_mark_store(const char *dir,
+                              const uint8_t key[32], uint64_t epoch, uint64_t generation) {
+    pthread_mutex_lock(&g_lp_warm_marks_mu);
+    int result = 0;
+    struct nvk_driver_cache_status cache = {0};
+    if (epoch != g_lp_warm_broken_epoch && nvn_gpu_vk_pipe_cache_status(&cache, 0) &&
+        lp_warm_receipt_covers(&cache, epoch, generation)) {
+        result = s2a_program_cache_store(dir, key, cache.saved_digest, sizeof cache.saved_digest, NULL, 0) ? -1 : 1;
+        if (result == 1) lp_warm_remember_locked(dir, key, &cache, generation);
+    }
+    pthread_mutex_unlock(&g_lp_warm_marks_mu);
+    return result;
+}
+
+void nvk_shader_driver_cache_saved(uint64_t epoch, uint64_t generation,
+                                   const uint8_t previous[32], const uint8_t digest[32], int continued) {
+    if (!previous) return;
+    unsigned renewed = 0, revoked = 0;
+    pthread_mutex_lock(&g_lp_warm_marks_mu);
+    if (!continued) g_lp_warm_broken_epoch = epoch;
+    struct lp_warm_attested *m = &g_lp_warm_mark;
+    if (m->epoch == epoch) {
+        if (!continued) {
+            // A later save can reproduce an older SHA even after continuity broke.
+            const uint8_t no_receipt[32] = {0};
+            if (s2a_program_cache_store(m->dir, m->key, no_receipt, sizeof no_receipt, NULL, 0))
+                nvn_plat_log(NVN_PLAT_LOG_WARN, "warm", "libpack warm: marker revocation write failed");
+            else revoked = 1;
+            m->epoch = 0;
+        } else if (generation >= m->generation && !memcmp(m->digest, previous, sizeof m->digest)) {
+            if (s2a_program_cache_store(m->dir, m->key, digest, sizeof m->digest, NULL, 0)) {
+                m->epoch = 0;
+                nvn_plat_log(NVN_PLAT_LOG_WARN, "warm", "libpack warm: marker renewal write failed");
+            } else {
+                memcpy(m->digest, digest, sizeof m->digest);
+                renewed = 1;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_lp_warm_marks_mu);
+    if (renewed || revoked) {
+        char log[112];
+        snprintf(log, sizeof log, "libpack warm: driver_cache_receipts renewed=%u revoked=%u generation=%llu",
+                 renewed, revoked, (unsigned long long)generation);
+        nvn_plat_log(NVN_PLAT_LOG_INFO, "warm", log);
+    }
 }
 
 #include "nvk_gfx_canon_warm.inc"

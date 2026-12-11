@@ -1,4 +1,7 @@
 // 驱动管线缓存文件层，见 nvn_vk_driver_cache.h。纯文件/SHA-256 计算，宿主与设备同一份。
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE  // macOS 宿主在 POSIX 模式下也需要 O_NOFOLLOW。
+#endif
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -134,6 +137,35 @@ int nvk_driver_cache_read(const char *dir, const uint8_t uuid[16], void **data, 
     *size = (size_t)payload;
     if (partial) *partial = is_partial;
     return 0;
+}
+
+int nvk_driver_cache_matches(const char *dir, const uint8_t uuid[16], size_t size, const uint8_t digest[32]) {
+    char path[512];
+    if (!uuid || !digest || size <= NVK_PIPELINE_CACHE_HEADER_BYTES || size > NVK_DRIVER_CACHE_MAX ||
+        make_path(dir, uuid, path, sizeof path)) return 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return 0;
+    struct stat st;
+    uint8_t hdr[HDR_BYTES];
+    int match = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size == (off_t)(HDR_BYTES + size) &&
+                !read_full(fd, hdr, sizeof hdr) && get_u32(hdr) == NVK_DRIVER_CACHE_MAGIC &&
+                get_u32(hdr + 4) == NVK_DRIVER_CACHE_VERSION && get_u64(hdr + 8) == size &&
+                !memcmp(hdr + 16, digest, 32);
+    if (match) {
+        s2a_sha256 sha;
+        s2a_sha256_init(&sha);
+        uint8_t buf[32 * 1024], actual[32];
+        while (size) {
+            const size_t n = size < sizeof buf ? size : sizeof buf;
+            if (read_full(fd, buf, n)) { match = 0; break; }
+            s2a_sha256_update(&sha, buf, n);
+            size -= n;
+        }
+        s2a_sha256_final(&sha, actual);
+        match = match && !memcmp(actual, digest, sizeof actual);
+    }
+    close(fd);
+    return match;
 }
 
 int nvk_driver_cache_write(const char *dir, const uint8_t uuid[16], const void *data, size_t size, int partial,

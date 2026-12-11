@@ -27,11 +27,16 @@ struct nvk_driver_cache_status {
     uint64_t epoch, created, committed;
     size_t loaded_bytes, saved_bytes, live_bytes;
     uint8_t uuid[16], saved_digest[32];
-    int persistent, partial;
+    int persistent, partial, saving;
 };
 // 成功返回 1。measure=0 不向驱动取数，只读已有回执。
 int nvn_gpu_vk_pipe_cache_status(struct nvk_driver_cache_status *out, int measure);
 void nvn_gpu_vk_pipe_cache_flush(uint64_t deadline);
+// Backend writer notification. A null previous digest denotes the first complete lineage.
+// This runs outside the backend cache lock, before the writer reports completion.
+void nvk_shader_driver_cache_saved(uint64_t epoch, uint64_t generation,
+                                   const uint8_t previous[32], const uint8_t digest[32], int continued);
+
 
 static inline int nvk_driver_cache_blob_complete(const struct nvk_driver_cache_status *cache) {
     const uint8_t empty[sizeof cache->saved_digest] = {0};
@@ -54,6 +59,9 @@ int nvk_driver_cache_name(const uint8_t uuid[16], char out[NVK_DRIVER_CACHE_NAME
 // 文件不存在返回 1（不是错误）；损坏/超限返回负数并写 why。
 int nvk_driver_cache_read(const char *dir, const uint8_t uuid[16], void **data, size_t *size, int *partial,
                           char *why, size_t why_size);
+
+// 核对当前磁盘完整快照仍是已确认的旧负载。流式校验，不额外分配整个 blob。
+int nvk_driver_cache_matches(const char *dir, const uint8_t uuid[16], size_t size, const uint8_t digest[32]);
 
 // 写：先写同目录临时文件并 fsync，再 rename 原子替换；失败返回负数并写 why。
 // size 为 0 或超过上限直接拒绝（空缓存没有恢复价值）。

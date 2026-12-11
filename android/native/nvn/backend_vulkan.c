@@ -3475,6 +3475,10 @@ static int plcw_live_locked(const struct plcw_job *job) {
     return g_plc && g_plc_epoch == job->epoch && !g.device_lost;
 }
 
+void nvk_shader_driver_cache_saved(uint64_t epoch, uint64_t generation,
+                                   const uint8_t previous[32], const uint8_t digest[32], int continued)
+                                   __attribute__((weak));
+
 static void *plcw_main(void *arg) {
     struct plcw_job *job = arg;
     int counted = job->data != NULL;   // 局中已取的数据在派发时计入 saves
@@ -3487,27 +3491,34 @@ static void *plcw_main(void *arg) {
             pthread_mutex_unlock(&g_plc_mu);
             break;
         }
-        uint8_t previous[32];
+        uint8_t previous[32] = {0};
         size_t previous_size = 0;
-        int previous_partial = 0;
-        if (plcw_live_locked(job) && !g_plcw_failed) {
+        uint64_t previous_generation = 0;
+        int previous_partial = 0, compare = 0;
+        if (plcw_live_locked(job)) {
             memcpy(previous, g_plc_digest_saved, sizeof previous);
             previous_size = g_plc_size_saved;
             previous_partial = g_plc_partial_saved;
+            previous_generation = g_plc_committed;
+            compare = !g_plcw_failed;
         }
         pthread_mutex_unlock(&g_plc_mu);
 
         uint8_t digest[32];
         plc_digest(job->data, job->size, digest);
-        int same = job->size == previous_size && job->partial == previous_partial &&
+        int same = compare && job->size == previous_size && job->partial == previous_partial &&
                    memcmp(digest, previous, sizeof digest) == 0;
-        int written = 0;
+        const int previous_complete = previous_size > NVK_PIPELINE_CACHE_HEADER_BYTES && !previous_partial;
+        int written = 0, continued = 0;
         if (same) {
             __atomic_fetch_add(&g_plcw_same, 1, __ATOMIC_RELAXED);
         } else {
             if (!counted) __atomic_fetch_add(&g_plcw_started, 1, __ATOMIC_RELAXED);
             char why[96] = "";
             uint64_t started = now_ns();
+            if (nvk_shader_driver_cache_saved && previous_complete && !job->partial &&
+                job->size >= previous_size && job->made >= previous_generation)
+                continued = nvk_driver_cache_matches(job->dir, job->uuid, previous_size, previous);
             plc_ensure_dir(job->dir);
             written = nvk_driver_cache_write(job->dir, job->uuid, job->data, job->size, job->partial, why, sizeof why) == 0;
             if (written)
@@ -3533,10 +3544,18 @@ static void *plcw_main(void *arg) {
                 memcpy(g_plc_digest_saved, digest, sizeof digest);
             }
         }
+        if (live && written && nvk_shader_driver_cache_saved) {
+            // Publish the blob receipt before renewing its markers. Initial marker creation
+            // and renewal serialize in the shader owner. File I/O never holds g_plc_mu.
+            pthread_mutex_unlock(&g_plc_mu);
+            nvk_shader_driver_cache_saved(job->epoch, job->made, previous_complete ? previous : NULL, digest, continued);
+            pthread_mutex_lock(&g_plc_mu);
+        }
         if (!same) __atomic_fetch_add(written ? &g_plcw_ok : &g_plcw_fail, 1, __ATOMIC_RELAXED);
         // 追写仅在 Stop 刷盘（PLCW_FLUSH）期间生效；局中沿用 nvk_plc_every_ms 节流，避免连续编译期写放大。
         int more = 0;
-        if (!live || g_plcw_failed || g_plc_committed >= __atomic_load_n(&g_plc_made, __ATOMIC_ACQUIRE)) {
+        if (!plcw_live_locked(job) || g_plcw_failed ||
+            g_plc_committed >= __atomic_load_n(&g_plc_made, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&g_plcw_busy, 0, __ATOMIC_RELEASE);
         } else {
             int expected = PLCW_BUSY;
@@ -3640,7 +3659,8 @@ static void plc_flush_until(uint64_t deadline, int retained) {
             }
             epoch = g_plc_epoch;
             wanted = __atomic_load_n(&g_plc_made, __ATOMIC_ACQUIRE);
-            if (g_plc_size_saved && g_plc_committed == wanted) {
+            if (g_plc_size_saved && g_plc_committed == wanted &&
+                !(__atomic_load_n(&g_plcw_busy, __ATOMIC_ACQUIRE) & PLCW_BUSY)) {
                 char hash[65];
                 s2a_sha256_hex(g_plc_digest_saved, hash);
                 size_t size = g_plc_size_saved, required = g_plc_required_saved;
@@ -4230,6 +4250,7 @@ int nvn_gpu_vk_pipe_cache_status(struct nvk_driver_cache_status *out, int measur
         out->saved_bytes = g_plc_size_saved;
         out->persistent = g_plc_dir[0] != 0;
         out->partial = g_plc_partial_saved;
+        out->saving = (__atomic_load_n(&g_plcw_busy, __ATOMIC_ACQUIRE) & PLCW_BUSY) != 0;
         memcpy(out->uuid, g_plc_uuid, sizeof out->uuid);
         memcpy(out->saved_digest, g_plc_digest_saved, sizeof out->saved_digest);
     }
