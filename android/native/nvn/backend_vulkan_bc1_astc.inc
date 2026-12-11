@@ -128,24 +128,110 @@ static uint32_t bc1_astc_alignment(void) {
     return align < 16 ? 16 : align;
 }
 
+// 段完成后归还最大的块。扩容过程中，老命令仍可引用小块。
+static void bc1_astc_scratch_retire(struct nvn_gpu_cmd_s *c) {
+    struct bc1_astc_scratch *head = c->bc1_astc_scratch;
+    struct bc1_astc_scratch *discard = head->next;
+    pthread_mutex_lock(&g_mu);
+    if (!g.bc1_astc_spare || g.bc1_astc_spare->buf->bytes < head->buf->bytes) {
+        if (g.bc1_astc_spare) {
+            g.bc1_astc_spare->next = discard;
+            discard = g.bc1_astc_spare;
+        }
+        head->next = NULL;
+        g.bc1_astc_spare = head;
+    } else {
+        discard = head;
+    }
+    pthread_mutex_unlock(&g_mu);
+    while (discard) {
+        struct bc1_astc_scratch *next = discard->next;
+        nvn_gpu_buf_release(discard->buf, NULL, NULL);
+        free(discard);
+        discard = next;
+    }
+}
+
+static struct bc1_astc_scratch *bc1_astc_scratch_take(struct nvn_gpu_cmd_s *c, uint64_t bytes) {
+    pthread_mutex_lock(&g_mu);
+    struct bc1_astc_scratch *slot = g.bc1_astc_spare;
+    if (slot && slot->buf->bytes >= bytes) g.bc1_astc_spare = NULL;
+    else slot = NULL;
+    pthread_mutex_unlock(&g_mu);
+    if (!slot) {
+        slot = malloc(sizeof *slot);
+        if (!slot) return NULL;
+        uint64_t cap = VK_ARENA_MIN;
+        while (cap < bytes) cap *= 2;   // 每段扩容留下的总容量小于最后一块的两倍
+        nvn_gpu_err err = {0};
+        if (!rc_is(buf_create_impl(cap, NVN_GPU_MEM_DEVICE, NULL, BUF_ASTC_SCRATCH, &slot->buf, &err), NVN_GPU_OK)) {
+            free(slot);
+            return NULL;
+        }
+    }
+    slot->next = c->bc1_astc_scratch;
+    c->bc1_astc_scratch = slot;
+    return slot;
+}
+
+static void bc1_astc_scratch_prepare(struct nvn_gpu_cmd_s *c, VkBuffer buffer, uint64_t bytes, int reuse) {
+    VkBufferMemoryBarrier header = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = buffer, .offset = 0, .size = 16,
+    };
+    if (reuse) {
+        header.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        header.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &header, 0, NULL);
+        // 上一次拷贝读完输出块，再让编码器覆盖本次的块区间。
+        VkBufferMemoryBarrier payload = header;
+        payload.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        payload.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        payload.offset = 16;
+        payload.size = bytes - 16;
+        vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 0, NULL, 1, &payload, 0, NULL);
+    }
+    vkCmdFillBuffer(c->cb, buffer, 0, 16, 0);
+    header.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    header.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 0, NULL, 1, &header, 0, NULL);
+}
+
 // 源来自已拷入本段且不会再动的 BC 块。仅在该快照被证明不透明后准入采样存储。
 static int bc1_astc_encode(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, VkBuffer src, uint64_t offset,
                            uint64_t blocks, uint32_t level, uint32_t layer, VkOffset3D off, VkExtent3D ext) {
-    nvn_gpu_slice output;
-    nvn_gpu_err err = {0};
-    if (!bc1_astc_can_encode(blocks) ||
-        !rc_is(nvn_gpu_arena_alloc(c, 16 + blocks * 16, bc1_astc_alignment(), &output, &err), NVN_GPU_OK)) {
-        set_sticky(c, NVN_GPU_E_OOM, "BC1 ASTC 输出暂存不可用：%s", err.why);
+    if (!bc1_astc_can_encode(blocks)) {
+        set_sticky(c, NVN_GPU_E_OOM, "BC1 ASTC 编码超出设备范围");
         return 0;
     }
-    memset(output.cpu, 0, 16);
+    const uint64_t bytes = 16 + blocks * 16;
+    nvn_gpu_slice output = {0};
+    int reuse = 0;
+    if (g.bc1_astc_scratch_on && bytes <= TEX_STG_MAX) {
+        struct bc1_astc_scratch *slot = c->bc1_astc_scratch;
+        reuse = slot && slot->buf->bytes >= bytes;
+        if (!reuse) slot = bc1_astc_scratch_take(c, bytes);
+        if (slot) output.buf = slot->buf;
+    }
+    if (!output.buf) {
+        nvn_gpu_err err = {0};
+        if (!rc_is(nvn_gpu_arena_alloc(c, bytes, bc1_astc_alignment(), &output, &err), NVN_GPU_OK)) {
+            set_sticky(c, NVN_GPU_E_OOM, "BC1 ASTC 输出暂存不可用：%s", err.why);
+            return 0;
+        }
+        memset(output.cpu, 0, 16);
+    }
     VkDescriptorSet set;
     if (!alloc_sets(c, &g_bc1_astc.dsl, 1, &set, NULL, 0, 0)) {
         set_sticky(c, NVN_GPU_E_OOM, "BC1 ASTC 描述符集分配失败");
         return 0;
     }
     const VkDescriptorBufferInfo buffers[] = {
-        {src, offset, blocks * 8}, {output.buf->buffer, output.off, 16 + blocks * 16},
+        {src, offset, blocks * 8}, {output.buf->buffer, output.off, bytes},
     };
     const VkWriteDescriptorSet writes[] = {
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0,
@@ -154,6 +240,7 @@ static int bc1_astc_encode(struct nvn_gpu_cmd_s *c, struct nvn_gpu_tex_s *t, VkB
           .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &buffers[1] },
     };
     vkUpdateDescriptorSets(g.d, 2, writes, 0, NULL);
+    if (!output.cpu) bc1_astc_scratch_prepare(c, output.buf->buffer, bytes, reuse);
     const uint32_t count = (uint32_t)blocks;
     vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_bc1_astc.pipe);
     vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_bc1_astc.layout, 0, 1, &set, 0, NULL);
