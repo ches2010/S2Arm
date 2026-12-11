@@ -91,7 +91,7 @@ static void event(void) {
     if (g_lpend >= 0 && rnd() % 2) { g_pg_gen[g_lpend] = g_dirty_now + 1; memset(g_pmem + (size_t)g_lpend * PG + 600, (int)(rnd() & 0xff), 8); g_lpub++; g_lpend = -1; return; }   // 写到一半的事件写完：日志里这才看得见
     switch (rnd() % 19) {
     case 0: case 1: page_dirty(rnd()); break;                                   // 写跟踪事件：这一页要重新同步
-    case 2: rp_buf_frame_flip(); break;                                          // 换到另一份镜像
+    case 2: rp_buf_frame_flip(); break;                                          // 帧间翻转偏好
     case 3: case 15: if (!g_land_id) g_land_id = rp_buf_gpu_write_note(g_base + (rnd() % 6) * PG + 64, 64, &g_land_key); else { rp_buf_gpu_write_land(g_land_key, g_land_id, (int)(rnd() & 1)); g_land_id = 0; } break;   // GPU 写登记 / 落地
     case 4: { const int k = (int)(rnd() % 6); tex_fill(k); nvn_be_tex_cpu_written(&TX[k]); g_dirty_written = ++g_dirty_now; break; }   // CPU 写贴图（显式通知）
     case 11: { const int k = 1 + 2 * (int)(rnd() % 3); tex_fill(k); g_dirty_written = g_dirty_now + 1; g_dirty_now += 2; break; }   // CPU 写已在册的贴图：只有页脏
@@ -154,6 +154,24 @@ static void run(int seed, int subs) {
     }
     g_rec = 0;
 }
+static void mirror_flip_epoch(void) {
+    pass_fresh();
+    g_flag_mirror2_max_mb = 0;
+    const uint64_t base = (uintptr_t)g_pmem;
+    nvn_be_pool_add(g_pmem, sizeof g_pmem);
+    nvn_be_sub_begin();
+    nvn_gpu_buf first = NULL, second = NULL;
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, &first, NULL) && first);
+    const uint64_t epoch = rp_buf_epoch();
+    rp_buf_frame_flip();
+    CHECK(rp_buf_epoch() != epoch);
+    CHECK(rp_buf_resolve(&g_fake_cmd, base, PG, &second, NULL) && second && second != first);
+    nvn_be_sub_commit();
+    fake_complete(NVN_GPU_DONE_OK);
+    g_flag_mirror2_max_mb = -1;
+    pass_fresh();
+}
+
 static int unit(void) {   // 取视图跟踪：不归备忘管的不沿用；沿用要把表里的视图标成本轮已交出
     g_flag_vf_sets = 128;   // 下面插 6000 个视图要把沿用的那组挤满：按旧容量 128 组 x 8 格（1024 组时那组平均只进 6 个，不标交出也挤不掉）
     pass_fresh(); g_buf_cpu_auto = 1; g_dirty_now = 100; mk_texs(); nvn_be_pool_add(g_pmem, sizeof g_pmem);
@@ -245,6 +263,8 @@ static int unit(void) {   // 取视图跟踪：不归备忘管的不沿用；沿
         if (g_same_red1[0]) printf("  %s\n", g_same_red1);
         rp_draw_same_force = -1;
     }
+    mirror_flip_epoch();
+    t_mirror_on_demand();  // 已初始化脏页与在途读相撞：默认策略换份时也要作废解析代号。
     printf("unit %d 项 %d 红\n", g_checks, g_fail); printf("%s t_nvn_draw_same：单元 %s\n", g_fail ? "✗" : "✓", g_fail ? "有红" : "全过"); return g_fail;
 }
 int main(int argc, char **argv) {
