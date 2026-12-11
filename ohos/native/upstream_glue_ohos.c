@@ -65,3 +65,25 @@ int s2a_android_stall_off_apply(const char *docs) { (void)docs; return 0; }
 int s2a_android_dguard_launch(uint64_t program_id, const char *game_data_dir, unsigned direct_abi) {
     (void)program_id; (void)game_data_dir; (void)direct_abi; return 0;
 }
+
+// ---- 运行时现场改写 NRO（android/native/nro_rewrite.c，共享源清单）：「本 App files 目录」接缝 ----
+// 安卓侧由 bridge.cpp 的 configureGpuDriver 在每次装载后设；鸿蒙外壳没有同名接缝，这里由宿主的
+// state 目录（<files>/states/<titleId>；该布局在 s2a_ohos_shell_run 里已校验）向上两级派生，口径同
+// nvn_ohos_set_dirs 那段。开局前（state 目录未设）返回 NULL：调用方按自己的口径报错
+// （nro_rewrite.c 的 cache_root → ENOTDIR），不伪造路径。
+const char *s2a_ohos_state_directory(void);   // ohos/host/host_ohos.c：宿主保存的 state 目录
+const char *s2a_android_gpu_driver_files_dir(void) {
+    static __thread char files[1024];
+    const char *state = s2a_ohos_state_directory();
+    if (!state) return NULL;
+    size_t n = strlen(state);
+    if (n + 1 > sizeof files) return NULL;
+    memcpy(files, state, n + 1);
+    char *title = strrchr(files, '/');
+    if (!title) return NULL;
+    *title = 0;
+    char *states = strrchr(files, '/');
+    if (!states || strcmp(states, "/states")) return NULL;
+    *states = 0;
+    return files;
+}
