@@ -12,14 +12,15 @@
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../../../.." && pwd)
 mode=${1:-}
-case "$mode" in ''|--negative-mask-double|--negative-mask-half|--negative-window|--negative-cs-gate) ;; *) exit 64 ;; esac
+case "$mode" in ''|--negative-mask-double|--negative-mask-half|--negative-window|--negative-cs-gate|--negative-canon-generation|--negative-canon-digest|--negative-canon-epoch|--negative-canon-clip|--negative-canon-remap|--negative-canon-nan|--negative-canon-source|--negative-canon-recipe-failed|--negative-canon-drop) ;; *) exit 64 ;; esac
 stages="${S2A_SSBO_WINDOW_STAGES:-$repo/build/libpack-ssbo-window/stages}"
 [ -f "${stages}/window_vs.key" ] || { echo "【红】缺宿主出料 ${stages}（见本脚本文件头）" >&2; exit 2; }
 out="$repo/build/vk-libpack-ssbo-window"
 mkdir -p "$out/shaders"
 : "${S2A_LAVAPIPE_ICD:?lavapipe required}" "${S2A_VK_LAYER_DIR:?validation required}"
 glslc_bin=${GLSLC:-glslc}
-for shader in libpack_window.frag libpack_full.vert; do
+for shader in libpack_window.frag libpack_full.vert libpack_canon_unmatched.frag \
+              libpack_canon_attrs.vert libpack_canon_mrt.frag libpack_canon_depth.frag; do
     "$glslc_bin" --target-env=vulkan1.1 "$repo/android/tests/vk/shaders/$shader" -o "$out/shaders/$shader.spv"
 done
 inc=()
@@ -39,10 +40,31 @@ src=("$repo/android/tests/vk/t_replay_libpack_ssbo_window.c" "$repo/graphics/nvn
      "$repo/graphics/nvn/gfx/nvn/nvn_tex.c" "$repo/graphics/nvn/gfx/tex/nvn_deswizzle.c")
 binary="$out/test"; log="$out/run.log"
 if [ -n "$mode" ]; then
-    python3 - "$repo" "$out" "$mode" <<'PY'
+    mutant_dir="$out/${mode#--}.src"
+    mkdir -p "$mutant_dir"
+    python3 - "$repo" "$mutant_dir" "$mode" <<'PY'
 import pathlib, sys
 repo, out, mode = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
-if mode == '--negative-cs-gate':
+if mode == '--negative-canon-generation':
+    path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'
+    before, after = 'cache->committed >= generation', '1'
+elif mode == '--negative-canon-digest':
+    path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'
+    before, after = '!memcmp(payload, before->saved_digest, n)', '1'
+elif mode.startswith('--negative-canon-'):
+    path, name = repo / 'android/native/gfx_plat/nvk_gfx_canon_warm.inc', 'nvk_gfx_canon_warm.inc'
+    before, after = {
+        '--negative-canon-epoch': ('p->before.epoch, p->generation)', 'cache.epoch, p->generation)'),
+        '--negative-canon-clip': ('desc.clip_neg1 = (uint8_t)dcc;', 'desc.clip_neg1 = 0;'),
+        '--negative-canon-remap': ('.zremap = !dcc,', '.zremap = 0,'),
+        '--negative-canon-nan': ('desc.color.blend_en = 1;', 'desc.color.blend_en = 0;'),
+        '--negative-canon-source': ('if (pairs_fd < 0 && manifest_fd < 0)', 'if (pairs_fd < 0)'),
+        '--negative-canon-recipe-failed': ('!atomic_load(&p->recipe_failed)', '1'),
+        '--negative-canon-drop': ('if (!p->dcc && canon_drop_unwritten(&hint))', 'if (p->dcc && canon_drop_unwritten(&hint))'),
+    }[mode]
+    # Quoted includes prefer the translation unit directory. Copy it next to the mutant.
+    (out / 'nvk_shader_mutant.c').write_bytes((path.parent / 'nvk_shader.c').read_bytes())
+elif mode == '--negative-cs-gate':
     path, name = repo / 'android/native/gfx_plat/nvk_shader.c', 'nvk_shader_mutant.c'
     before = 'rp_S.skey[5], unaligned ? LIBPACK_SSBO_WINDOW : LIBPACK_ALIGNED,'
     after = 'rp_S.skey[5], unaligned ? LIBPACK_OTHER_STATE : LIBPACK_ALIGNED,'
@@ -58,24 +80,56 @@ s = path.read_text()
 assert s.count(before) == 1, 'mutation anchor changed: ' + mode
 (out / name).write_text(s.replace(before, after))
 PY
-    case "$mode" in --negative-window) src[1]="$out/rp_draw_mutant.c" ;; --negative-cs-gate) src[5]="$out/nvk_shader_mutant.c" ;; *) src[7]="$out/libpack_mutant.c" ;; esac
+    case "$mode" in --negative-window) src[1]="$mutant_dir/rp_draw_mutant.c" ;; --negative-cs-gate|--negative-canon-generation|--negative-canon-digest|--negative-canon-*) src[5]="$mutant_dir/nvk_shader_mutant.c" ;; *) src[7]="$mutant_dir/libpack_mutant.c" ;; esac
     binary="$out/test-${mode#--}"; log="$out/${mode#--}.log"
 fi
 cc -D_POSIX_C_SOURCE=200809L -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter -ffunction-sections -fdata-sections \
-    -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" -Wl,--gc-sections -lvulkan -lpthread -lm -o "$binary"
+    -DS2A_ANDROID_VK_BACKEND_NVN_VK=1 "${inc[@]}" "${src[@]}" -Wl,--gc-sections -Wl,--wrap=nvn_gpu_vk_pipe_cache_status -Wl,--wrap=nvn_gpu_vk_pipe_cache_flush \
+    -Wl,--wrap=vkCreateGraphicsPipelines -Wl,--wrap=vkDestroyPipeline -Wl,--wrap=vkCreatePipelineCache \
+    -Wl,--wrap=vkCreateRenderPass -lvulkan -lpthread -lm -o "$binary"
 export VK_ICD_FILENAMES="$S2A_LAVAPIPE_ICD" VK_DRIVER_FILES="$S2A_LAVAPIPE_ICD"
-export VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+export VK_LAYER_PATH="$S2A_VK_LAYER_DIR" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
+unset VK_LAYER_ENABLES
+export VK_LAYER_VALIDATE_SYNC=1
+validation_diagnostic='Validation (Error|Warning)|VUID-|SYNC-HAZARD-|UNASSIGNED-'
 # 注入夹具能力判定，实际设备仍须报告并启用 geometryShader；探测合同由 Vulkan 主套件验证。
 printf '%s\n' '{"source":"probe","gs_occlusion":"supported"}' > "$out/gs-probe-result.json"
 export S2A_CAPPROBE_RESULT="$out/gs-probe-result.json"
-set +e
-timeout 600 "$binary" "$out/shaders" "$stages" > "$log" 2>&1
-rc=$?
-set -e
+run_fixture() {
+    rc=0
+    S2A_TEST_CANON_DCC="$1" timeout 600 "$binary" "$out/shaders" "$stages" \
+        "$repo/graphics/nvn/games/01006F8002326000/pso_manifest.tsv" > "$log" 2>&1 || rc=$?
+}
 if [ -n "$mode" ]; then
+    case "$mode" in
+        --negative-canon-remap|--negative-canon-drop) run_fixture 0 ;;
+        *) run_fixture 1 ;;
+    esac
     # 撤改后必须红在字节断言上（不是编译 / 设备 / 校验层错），而且不能全红：对齐且余数 0 的用例里错掩码仍可能碰巧对，所以只要求有断言红
-    if [ "$mode" = --negative-cs-gate ]; then pat='FAIL .*: cs-A[0-9]+-rem[0-9]+ library hit'; what='library hit'; else pat='FAIL .*: A[0-9]+-rem[0-9]+ guest bytes'; what='guest bytes'; fi
-    if [ "$rc" = 0 ] || ! grep -q 'device: llvmpipe' "$log" || ! grep -qE "$pat" "$log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then cat "$log"; exit 1; fi
+    if [ "$mode" = --negative-canon-generation ]; then
+        pat='FAIL .*: graphics Canon no marker for uncommitted generation'; what='缓存落盘代际'
+    elif [ "$mode" = --negative-canon-digest ]; then
+        pat='FAIL .*: graphics Canon rejects a changed cache digest'; what='驱动缓存摘要'
+    elif [ "$mode" = --negative-cs-gate ]; then
+        pat='FAIL .*: cs-A[0-9]+-rem[0-9]+ library hit'; what='library hit'
+    elif [ "$mode" = --negative-canon-epoch ]; then
+        pat='FAIL .*: graphics Canon rejects a replaced cache generation'; what='图形 Canon 缓存代际'
+    elif [ "$mode" = --negative-canon-clip ]; then
+        pat='FAIL .*: graphics Canon depth clip control matches'; what='图形 Canon 深度裁剪'
+    elif [ "$mode" = --negative-canon-remap ]; then
+        pat='FAIL .*: graphics Canon rewrites both VS variants without DCC'; what='图形 Canon 深度映射'
+    elif [ "$mode" = --negative-canon-nan ]; then
+        pat='FAIL .*: graphics Canon needs a rewritten FS and mask specialization'; what='图形 Canon NaN 防护'
+    elif [ "$mode" = --negative-canon-source ]; then
+        pat='FAIL .*: graphics Canon R-only input schedules a pair'; what='清单独立入口'
+    elif [ "$mode" = --negative-canon-recipe-failed ]; then
+        pat='FAIL .*: graphics Canon failed sibling recipe prevents completion marker'; what='同对一条配方失败时禁写标记'
+    elif [ "$mode" = --negative-canon-drop ]; then
+        pat='FAIL .*: graphics Canon Mali alone warms drop_unwritten mask 0x01'; what='Mali 裁剪变体'
+    else
+        pat='FAIL .*: A[0-9]+-rem[0-9]+ guest bytes'; what='guest bytes'
+    fi
+    if [ "$rc" != 1 ] || ! grep -q 'device: llvmpipe' "$log" || ! grep -qE "$pat" "$log" || grep -qE "$validation_diagnostic" "$log"; then cat "$log"; exit 1; fi
     echo "libpack-ssbo-window $mode: PASS（撤改后红在「${what}」：$(grep -cE "$pat" "$log") 档）"
     if [[ "$mode" = --negative-mask-* ]]; then
         gs_count=$(grep -cE 'FAIL .*: gs-vg[0-9]+-A64-rem[0-9]+ guest bytes' "$log")
@@ -83,13 +137,19 @@ if [ -n "$mode" ]; then
     fi
     exit 0
 fi
-cat "$log"
-if [ "$rc" != 0 ] || ! grep -q 'device: llvmpipe' "$log" || ! grep -q 'libpack SSBO window: failures=0' "$log" || grep -qE 'Validation Error|VUID-|SYNC-HAZARD-' "$log"; then
-    echo '【红】图形 LibPack 存储缓冲窗口回放失败或有 Vulkan 校验错误' >&2; exit 1
-fi
-echo '【绿】LibPack 存储缓冲窗口：VS、FS、GS、CS 各 12 档，逐字节读回与手算一致，GS 覆盖点、线、三角，CS 覆盖原子加及旧值，旧库只支持对齐绑定，validation 0 条'
+for dcc in 1 0; do
+    log="$out/run-dcc-$dcc.log"
+    run_fixture "$dcc"
+    cat "$log"
+    if [ "$rc" != 0 ] || ! grep -q 'device: llvmpipe' "$log" ||
+        ! grep -q 'libpack SSBO window: failures=0' "$log" || grep -qE "$validation_diagnostic" "$log"; then
+        echo "【红】LibPack 回放或 Vulkan 校验失败（DCC=${dcc}）" >&2
+        exit 1
+    fi
+done
+echo '【绿】LibPack 存储缓冲窗口：VS、FS、GS、CS 各 12 档，逐字节读回与手算一致，GS 覆盖点、线、三角，CS 覆盖原子加及旧值，旧库只支持对齐绑定，VVL + SyncVal 0 错 0 告警'
 echo '【负对照开始】'
-for mutant in mask-double mask-half window cs-gate; do
+for mutant in mask-double mask-half window cs-gate canon-generation canon-digest canon-epoch canon-clip canon-remap canon-nan canon-source canon-recipe-failed canon-drop; do
     if ! bash "$0" "--negative-$mutant"; then
         echo '【负对照结束】'
         echo "【红】LibPack 存储缓冲窗口负对照失败：$mutant" >&2

@@ -27,6 +27,8 @@ NVK_WARM_OFF=1 "$tmp/t"                      # ⑦ 开关关 + 无预热线程�
 NVK_WARM_SLOW_SAVE_US=3000000 "$tmp/t"        # ⑤ 慢落盘：Stop 必须有界
 NVK_WARM_OFF=1 NVK_WARM_SLOW_SAVE_US=3000000 "$tmp/t"   # ⑥ 没有预热线程 + 慢落盘
 NVK_TEST_PROGRESS=1 "$tmp/t"                 # ⑧ 进度读数
+NVK_TEST_LIBPACK_GFX=pass "$tmp/t"
+NVK_TEST_LIBPACK_GFX=stop "$tmp/t"
 "$cc_bin" "${CFLAGS[@]}" -g -fsanitize=thread -o "$tmp/tsan" "$android/tests/nvn_warm_test.c" "$android/native/nvn/nvn_warm.c"
 # Linux 上关地址随机化再跑：mmap_rnd_bits 调高的内核（WSL2 为 32）上 TSan 的影子内存映射会撞上，程序起不来；只改本进程，不动系统设置
 tsan_run=(); [ "$(uname -s)" = Linux ] && tsan_run=(setarch "$(uname -m)" -R)

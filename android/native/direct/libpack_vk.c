@@ -243,6 +243,10 @@ int s2a_libpack_get(const struct s2a_libpack *lp, const uint8_t key[8], unsigned
     return S2A_LIBPACK_HIT;
 }
 
+int s2a_libpack_get_base_spirv(const struct s2a_libpack *lp, const uint8_t key[8], uint8_t **bytes, size_t *len) {
+    return s2a_libpack_get(lp, key, LP_K_BSPV, bytes, len, NULL, 0);
+}
+
 // ---------------- _b.json → s2a-direct-program-v1 ----------------
 
 // 阶段名 ↔ StageNo（DshVk.cs StageNo 表同值）/ NVN 位序 ↔ v1 阶段名
@@ -1379,16 +1383,17 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
     g_lp_why = S2A_LIBPACK_WHY_NONE;
     if (!lp || !lp->p.idx || !keys || !json || !json_len || !stages) return S2A_LIBPACK_INVALID;
     *json = NULL; *json_len = 0;
+    const int count = !gfx || !gfx->speculative;
     // 图形接受口径同现编（DirectProgram.Parse）：vs+fs，或 vs+gs+fs（几何走原生几何阶段），或只有 vs（只写深度的绘制：
     //   深度预通道、阴影图；解析侧 allow_vs_only、后端 C76 管线都已支持，不造 fs）；别的形状（只有 fs / 带 tcs|tes / cs 走
     //   compute 线）本函数产不出可采纳结果，按 miss 如实回。
     if (stages != 0x1 && stages != 0x3 && stages != 0x7) {
         if (why && why_size) snprintf(why, why_size, "stages=0x%x is not a vs, vs+fs or vs+gs+fs program", stages);
-        atomic_fetch_add(&g_misses, 1);
+        if (count) atomic_fetch_add(&g_misses, 1);
         return S2A_LIBPACK_MISS;
     }
     if (gfx && gfx->zremap && ((stages != 0x1 && stages != 0x3) || gfx->require_ssbo_window)) {
-        atomic_fetch_add(&g_rejects, 1);
+        if (count) atomic_fetch_add(&g_rejects, 1);
         return lp_fail(why, why_size, "vsdepth_program_shape");
     }
     // 几何程序：设备没开 geometryShader 照旧 miss（现编同判据：profile 的 supportsGeometryShader）；
@@ -1397,13 +1402,13 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
     if (stages == 0x7) {
         if (!gfx || !s2a_libpack_profile_geometry_shader(gfx->profile_json, gfx->profile_bytes)) {
             if (why && why_size) snprintf(why, why_size, "geometryShader is not enabled in the profile");
-            atomic_fetch_add(&g_misses, 1);
+            if (count) atomic_fetch_add(&g_misses, 1);
             return S2A_LIBPACK_MISS;
         }
         gs_topology = lp_input_topology(gfx->topology);
         if (gs_topology < 0) {
             if (why && why_size) snprintf(why, why_size, "geometry input topology %s has no library variant", gfx->topology ? gfx->topology : "(none)");
-            atomic_fetch_add(&g_misses, 1);
+            if (count) atomic_fetch_add(&g_misses, 1);
             return S2A_LIBPACK_MISS;
         }
     }
@@ -1455,9 +1460,11 @@ int s2a_libpack_program_v1(const struct s2a_libpack *lp_c, const uint8_t keys[6]
     }
 out:
     free(st.b); free(bd.b);
-    if (worst == S2A_LIBPACK_HIT) atomic_fetch_add(&g_hits, 1);
-    else if (worst == S2A_LIBPACK_MISS) atomic_fetch_add(&g_misses, 1);
-    else atomic_fetch_add(&g_rejects, 1);
+    if (count) {
+        if (worst == S2A_LIBPACK_HIT) atomic_fetch_add(&g_hits, 1);
+        else if (worst == S2A_LIBPACK_MISS) atomic_fetch_add(&g_misses, 1);
+        else atomic_fetch_add(&g_rejects, 1);
+    }
     return worst;
 }
 

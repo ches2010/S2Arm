@@ -61,6 +61,7 @@
 #include "nvn_vk_pipe_warm.h"     // 预热清单：warm 标记 / 命中计数的口径
 #include "nvn_vk_pipe_diag.h"     // 计算管线现建慢行的文本（带阶段键与出库标记）
 #include "nvn_vk_driver_cache.h"   // 驱动管线缓存的落盘文件层（见「驱动管线缓存」一节）
+#include "nvn_vk_gfx_warm.h"
 #include "nvn_fmt_info.h"
 #include "nvn_vk_border.h"   // 没有 VK_EXT_custom_border_color 时边框色就近取内置三档（纯逻辑，宿主单测）
 #include "nvn_fmt_expand.h"
@@ -4207,6 +4208,29 @@ static void pipe_call_leave(void) {
     pthread_mutex_unlock(&g_mu);
 }
 
+int nvn_gpu_vk_pipe_cache_status(struct nvk_driver_cache_status *out, int measure) {
+    if (!out || !pipe_call_enter(NULL)) return 0;
+    *out = (struct nvk_driver_cache_status){0};
+    pthread_mutex_lock(&g_plc_mu);
+    int ok = g_plc && !g.device_lost;
+    if (ok && measure)
+        ok = vkGetPipelineCacheData(g.d, g_plc, &out->live_bytes, NULL) == VK_SUCCESS;
+    if (ok) {
+        out->epoch = g_plc_epoch;
+        out->created = __atomic_load_n(&g_plc_made, __ATOMIC_ACQUIRE);
+        out->committed = g_plc_committed;
+        out->loaded_bytes = g_plc_loaded;
+        out->saved_bytes = g_plc_size_saved;
+        out->persistent = g_plc_dir[0] != 0;
+        out->partial = g_plc_partial_saved;
+        memcpy(out->uuid, g_plc_uuid, sizeof out->uuid);
+        memcpy(out->saved_digest, g_plc_digest_saved, sizeof out->saved_digest);
+    }
+    pthread_mutex_unlock(&g_plc_mu);
+    pipe_call_leave();
+    return ok;
+}
+
 #if defined(S2A_BACKEND_PIPE_CALL_TEST)
 static pthread_mutex_t g_pipe_test_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_pipe_test_cv = PTHREAD_COND_INITIALIZER;
@@ -6718,8 +6742,11 @@ static uint64_t sh_key64(const struct nvn_gpu_shader_s *sh) {
 static void pipe_ring_note(const nvn_gpu_stage_desc *st, int compute) {
     if (s2a_fatal_pipe_note) s2a_fatal_pipe_note(sh_key64(st[0].sh), compute ? 0 : sh_key64(st[1].sh), compute);
 }
+enum pipe_canon_mode { PIPE_RUNTIME, PIPE_CANON_BASE, PIPE_CANON_NAN_GUARD };
+
 static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreateFlags extra_flags,
-                                     struct nvn_gpu_pipe_s **out, nvn_gpu_err *err, int *compile_required) {
+                                     struct nvn_gpu_pipe_s **out, nvn_gpu_err *err, int *compile_required,
+                                     enum pipe_canon_mode canon) {
     const uint64_t t_build0 = now_ns();   // 长帧行：建成才记（note_sync_pipeline）
     *out = NULL;
     if (compile_required) *compile_required = 0;
@@ -6770,6 +6797,8 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
         nvn_gpu_rc ready = float_blend_nan_module(fs, &guard_slots, &guarded_fs, &blend_map, err);
         if (!nvn_gpu_ok(ready)) return ready;
     }
+    if (canon == PIPE_CANON_NAN_GUARD && !guard_slots)
+        return fail(err, NVN_GPU_E_UNSUPPORTED, "Canon fragment NaN guard unavailable");
     VkShaderModule late_fs = VK_NULL_HANDLE;
     if (d->late_depth) {
         if (d->samples > 1 || !d->dfmt || !d->ds.dt || d->ds.dw || d->ds.st || d->rast_discard || d->ms.a2c ||
@@ -7208,8 +7237,12 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
         return bad;
     }
     if (!cache_probe) {
-        demand_build_note(wall_ns, &feedback);
+        if (!canon) demand_build_note(wall_ns, &feedback);
         plc_created();
+    }
+    if (canon) {   // The shared driver cache owns the compiled result.
+        destroy_pipe_objects(p);
+        return rc(NVN_GPU_OK);
     }
     { // 原有长帧读数也含 plc_created 的局中补写；PSO feedback 的墙钟只量 vkCreate。
       static int slow = -1; if (slow < 0) slow = nvn_plat_flag("nvk_hitch_log", 0) != 0;
@@ -7269,7 +7302,83 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
 }
 
 static nvn_gpu_rc pipe_build(const nvn_gpu_pipe_desc *d, struct nvn_gpu_pipe_s **out, nvn_gpu_err *err) {
-    return pipe_build_flagged(d, 0, out, err, NULL);
+    return pipe_build_flagged(d, 0, out, err, NULL, PIPE_RUNTIME);
+}
+
+int nvn_gpu_vk_gfx_warm_supported(void) {
+    if (!pipe_call_enter(NULL)) return 0;
+    const int ok = g_plc && !g.device_lost && !g.dev->graphics_pipeline_library_enabled;
+    pipe_call_leave();
+    return ok;
+}
+
+static int canon_format(VkFormat f, VkFormatFeatureFlags features, int vertex) {
+    if (f == VK_FORMAT_UNDEFINED) return 0;
+    VkFormatProperties props;
+    vkGetPhysicalDeviceFormatProperties(g.phys, f, &props);
+    return ((vertex ? props.bufferFeatures : props.optimalTilingFeatures) & features) == features;
+}
+
+nvn_gpu_rc nvn_gpu_vk_gfx_warm_pipeline(const nvn_gpu_pipe_desc *d, int require_nan_guard, nvn_gpu_err *err) {
+    if (!pipe_call_enter(err)) return rc(NVN_GPU_E_STOPPED);
+    nvn_gpu_rc result;
+    if (!g_plc || g.device_lost || g.dev->graphics_pipeline_library_enabled) {
+        result = fail(err, NVN_GPU_E_UNSUPPORTED, "Canon needs the shared monolithic graphics cache");
+        goto done;
+    }
+    if (require_nan_guard && !g.float_blend_nan_guard) {
+        result = fail(err, NVN_GPU_E_UNSUPPORTED, "Canon fragment NaN guard unavailable");
+        goto done;
+    }
+    const VkPhysicalDeviceLimits *limits = &g.dev->properties.limits;
+    for (uint32_t i = 0; i < 16; i++) {
+        if (!d->attr[i].fmt) continue;
+        const uint32_t stream = d->attr[i].stream;
+        if (i >= limits->maxVertexInputAttributes || stream >= 16 || stream >= limits->maxVertexInputBindings ||
+            d->attr[i].offset > limits->maxVertexInputAttributeOffset ||
+            !canon_format(nvn_vk_format(d->attr[i].fmt), VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT, 1)) {
+            result = fail(err, NVN_GPU_E_UNSUPPORTED, "Canon vertex format/location %u unsupported", i);
+            goto done;
+        }
+        const uint32_t divisor = d->stream[stream].divisor;
+        if (d->stream[stream].stride > limits->maxVertexInputBindingStride ||
+            (divisor > 1 && (!g.dev->vertex_divisor_enabled || divisor > g.dev->max_vertex_attrib_divisor))) {
+            result = fail(err, NVN_GPU_E_UNSUPPORTED, "Canon vertex stride/divisor for stream %u unsupported", stream);
+            goto done;
+        }
+    }
+    int color_gap = 0;
+    for (uint32_t i = 0; i < 8; i++) {
+        if (!d->cfmt[i]) { color_gap = 1; continue; }
+        const unsigned blend = (d->color.blend_en >> i) & 1u;
+        VkFormatFeatureFlags features = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+        if (blend) features |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+        if (i >= limits->maxColorAttachments || (color_gap && !g.dev->core_features.independentBlend) ||
+            !canon_format(nvn_vk_tex_format(d->cfmt[i]), features, 0)) {
+            result = fail(err, NVN_GPU_E_UNSUPPORTED, "Canon color format/location %u unsupported", i);
+            goto done;
+        }
+        if (i && !g.dev->core_features.independentBlend &&
+            ((d->chmask.mask >> (4 * i) & 15u) != (d->chmask.mask & 15u) ||
+             blend != (d->color.blend_en & 1u) || (blend &&
+             (d->blend[i].src_rgb != d->blend[0].src_rgb || d->blend[i].dst_rgb != d->blend[0].dst_rgb ||
+              d->blend[i].src_a != d->blend[0].src_a || d->blend[i].dst_a != d->blend[0].dst_a ||
+              d->blend[i].eq_rgb != d->blend[0].eq_rgb || d->blend[i].eq_a != d->blend[0].eq_a)))) {
+            result = fail(err, NVN_GPU_E_UNSUPPORTED, "Canon independent blending for location %u unsupported", i);
+            goto done;
+        }
+    }
+    // The render pass may legitimately have zero color attachments.
+    const uint32_t dsfmt = d->dfmt ? d->dfmt : d->sfmt;
+    if (dsfmt && !canon_format(nvn_vk_tex_format(dsfmt), VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT, 0)) {
+        result = fail(err, NVN_GPU_E_UNSUPPORTED, "Canon depth/stencil format unsupported");
+        goto done;
+    }
+    struct nvn_gpu_pipe_s *unused = NULL;
+    result = pipe_build_flagged(d, 0, &unused, err, NULL, require_nan_guard ? PIPE_CANON_NAN_GUARD : PIPE_CANON_BASE);
+done:
+    pipe_call_leave();
+    return result;
 }
 
 // ---- 装缓存：双检去重（并发建同一配方只留一份）----
@@ -7364,7 +7473,7 @@ int nvn_vk_pipe_try_cached(const nvn_gpu_pipe_desc *d, const uint8_t identity[32
     struct nvn_gpu_pipe_s *fresh = NULL;
     int compile_required = 0;
     const VkPipelineCreateFlags probe = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT;
-    const nvn_gpu_rc br = pipe_build_flagged(d, probe, &fresh, NULL, &compile_required);
+    const nvn_gpu_rc br = pipe_build_flagged(d, probe, &fresh, NULL, &compile_required, PIPE_RUNTIME);
     if (compile_required) {
         __atomic_fetch_add(&g_pipe_cache_probe_miss, 1, __ATOMIC_RELAXED);
         if (g_plc_miss_log && __atomic_add_fetch(&g_plc_miss_logged, 1, __ATOMIC_RELAXED) <= 64) {

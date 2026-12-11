@@ -2,6 +2,7 @@
 #include "nvn_warm.h"
 #include "nvn_diag.h"
 #include "nvn_vk_prog_warm.h"
+#include "nvn_vk_gfx_warm.h"
 #include "nvn_vk_pipe_warm.h"
 #include "nvn_vk_pipe_demand.h"   // 首遇在编（s2a_warm_progress 的 pending_first）
 #include "nvn_plat.h"
@@ -71,7 +72,7 @@ static _Atomic unsigned g_detached;   // 预算内没退出 → detach 交还的
 //   速率来自一个小环（读的一侧和预热线程都采样，g_wp_mu 下）。安卓首帧不等预热，有清单就一开始在后台（WARM_BG + WARM_WHY_CONFIG，
 //   同 iOS DM_PSO_PREPARE=0 那一支）；清单跑完 WARM_DONE；没有清单 / 开关关 / 还在载入清单时 WARM_NONE
 static _Atomic int g_wp_phase = WARM_NONE, g_wp_why = WARM_WHY_NONE;
-static _Atomic long g_wp_total;
+static _Atomic long g_wp_total, g_gfx_done;
 static _Atomic uint64_t g_wp_t0;   // 纳秒，0 = 还没开始
 static pthread_mutex_t g_wp_mu = PTHREAD_MUTEX_INITIALIZER;
 static warm_ring g_wp_ring;
@@ -95,7 +96,7 @@ static uint64_t warm_now_ns(void) {
 
 // 本局预热集里已经有结论的行数（建好 / 失败；在途重试的不算，等它有结论）
 static long warm_rows_done(void) {
-    return (long)(atomic_load(&g_prog_built) + atomic_load(&g_prog_failed) + atomic_load(&g_pipe_built) + atomic_load(&g_pipe_failed));
+    return (long)(atomic_load(&g_prog_built) + atomic_load(&g_prog_failed) + atomic_load(&g_pipe_built) + atomic_load(&g_pipe_failed)) + atomic_load(&g_gfx_done);
 }
 static double wp_sample(uint64_t now, long done) {
     pthread_mutex_lock(&g_wp_mu);
@@ -302,6 +303,11 @@ static void warm_exit_stop(void) {
     warm_leave();
 }
 
+static int warm_gfx_stopping(void *unused) {
+    (void)unused;
+    return warm_stopping();
+}
+
 static void *warm_main(void *unused) {
     (void)unused;
     {   // 让出游戏线程：预热只是把关键路径上本来就要做的活提前，不跟游戏抢核（iOS 后台预热同样降 QoS）
@@ -310,11 +316,25 @@ static void *warm_main(void *unused) {
     }
     g_t0 = warm_now_ms();
     atomic_store(&g_wp_t0, warm_now_ns());
+    struct nvk_gfx_warm_plan *gfx = NULL;
+    const int gfx_count = nvk_gfx_warm_begin(&gfx, warm_gfx_stopping, NULL);
+    if (gfx_count) {
+        atomic_store(&g_wp_total, gfx_count);
+        atomic_store(&g_wp_why, WARM_WHY_CONFIG);
+        atomic_store(&g_wp_phase, WARM_BG);
+        for (int i = 0; i < gfx_count; ++i) {
+            if (warm_stopping()) goto stopped;
+            nvk_gfx_warm_build(gfx, (size_t)i);
+            atomic_fetch_add(&g_gfx_done, 1);
+        }
+        if (warm_stopping()) goto stopped;
+        nvk_gfx_warm_finished(gfx);
+        nvk_gfx_warm_persist(gfx);
+    }
     int loaded = warm_load();
     if (loaded == -1) {   // 载入重试期间就收到 Stop：照常落盘退出（清单落盘归本线程）
         warm_log("nvk warm：载入清单时收到 Stop，清单没载入");
-        warm_exit_stop();
-        return NULL;
+        goto stopped;
     }
     if (loaded < 0) {
         // 拿不到清单不是清单坏了，也不清退：本局真实 draw 还在记录新身份，定期落盘要靠这条线程，
@@ -332,13 +352,13 @@ static void *warm_main(void *unused) {
     int alias_budget = loaded < 0 ? 0 : nvk_prog_warm_alias_pending();   // 同内容组的变体程序（清单 rec.alias，开局冻结）：代表与管线都取完才取
     int prog_done = loaded < 0 ? 1 : 0, idle_rounds = 0, drained = 0;
     if (loaded >= 0) {   // 进度：本局预热集（开局冻结的这批）就是宿主看到的 total
-        atomic_store(&g_wp_total, (long)prog_budget + pipe_budget);
+        atomic_store(&g_wp_total, (long)gfx_count + prog_budget + pipe_budget);
         atomic_store(&g_wp_why, WARM_WHY_CONFIG);
         atomic_store(&g_wp_phase, WARM_BG);
     }
     int64_t last_log = warm_now_ms(), next_save = g_t0 + WARM_FIRST_SAVE_MS;
     for (;;) {
-        if (warm_stopping()) { warm_exit_stop(); return NULL; }
+        if (warm_stopping()) goto stopped;
         int did = 0;
         // 清单做完了不是「线程退休」：本局还在不断记录新的身份/配方，定期落盘要靠这条线程
         // （bench / 玩家直接杀进程时不会有 Stop，只有这里的周期性 save 能把记录留下来）。
@@ -420,6 +440,7 @@ static void *warm_main(void *unused) {
             if (now >= next_save) {
                 next_save = now + WARM_SAVE_MS;
                 warm_persist(0, "定期");
+                nvk_gfx_warm_persist(gfx);
             }
         }
         continue;
@@ -430,9 +451,14 @@ idle:
             if (now >= next_save) {
                 next_save = now + WARM_SAVE_MS;
                 warm_persist(0, "定期");
+                nvk_gfx_warm_persist(gfx);
             }
         }
-    }   // for(;;)：只从这里的上面的 Stop 分支退出（warm_exit_stop），不会走到循环外
+    }
+stopped:
+    nvk_gfx_warm_end(gfx);
+    warm_exit_stop();
+    return NULL;
 }
 
 void nvk_warm_start(void) {

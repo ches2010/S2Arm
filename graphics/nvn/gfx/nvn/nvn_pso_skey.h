@@ -74,6 +74,7 @@ static inline const char *pso_key_fmt_bad(const pso_key *k) {
     return 0;
 }
 
+#ifdef __OBJC__
 static inline void pso_skey_from(const pso_key *k, NvShader *vs, NvShader *fs, int merged, const pso_fz_desc *fz, pso_skey *out) {
     memset(out, 0, sizeof *out);
     memcpy(&out->k, k, sizeof out->k);
@@ -84,6 +85,8 @@ static inline void pso_skey_from(const pso_key *k, NvShader *vs, NvShader *fs, i
     out->fz = k->fsfn != NULL;
     if (fz) memcpy(&out->fz_desc, fz, sizeof out->fz_desc);
 }
+
+#endif
 
 static inline void pso_skey_hex(const pso_skey *key, char *out) {
     static const char hex[] = "0123456789abcdef";

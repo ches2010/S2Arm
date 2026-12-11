@@ -8,7 +8,13 @@
 // 对齐档 A = 16 / 64 / 256：设备真对齐 16，其余档位把后端取到的能力改大（描述符偏移取 A 的倍数同样满足真设备的 16）。
 //   基址 B = 池内 +0x4000 + A + 余数，余数 ∈ {0, 4, A/2, A-4}：B 的位 A 与位 A/2 都有取值，错的掩码（A/2、2A）总有一档读错地址。
 #define main backend_fixture_main
+#define __wrap_vkCreateGraphicsPipelines fixture_create_graphics
+#define nvn_plat_flag fixture_plat_flag
+#define nvn_plat_log fixture_plat_log
 #include "t_backend_vk.c"
+#undef nvn_plat_log
+#undef nvn_plat_flag
+#undef __wrap_vkCreateGraphicsPipelines
 #undef main
 #include "rp_shader.h"
 #include "rp_state.h"
@@ -26,6 +32,9 @@
 #include "direct/jv.h"
 #include "dmsh_chain.h"
 #include "direct/libpack_vk.h"
+#include "nvn_vk_gfx_warm.h"
+#include "nvn_vk_driver_cache.h"
+#include "nvk_gfx_canon_recipe.h"
 #include <stdalign.h>
 #include <sys/stat.h>
 
@@ -46,7 +55,7 @@ const prog_t *nvn_prog_snap_get(uint64_t serial, uint8_t keys[6][8], uint8_t *ok
     *ok = (uint8_t)((1u << guest_program.nstage) - 1);
     return &guest_program;
 }
-int rp_depth_zero(void) { return 0; }
+int rp_depth_zero(void) { return !g_dev.depth_clip_control_enabled; }
 int rp_origin_lower_left(void) { return 0; }
 void rp_perf_add(int index, uint64_t value) { (void)index; (void)value; }
 uint64_t rp_frame(void) { return 1; }
@@ -127,10 +136,10 @@ int rp_pass_begin(nvn_gpu_cmd c) { if (!pass_open) pass_begin_now(c); return 1; 
 void rp_pass_flush(nvn_gpu_cmd c) { if (pass_open) { nvn_gpu_pass_end(c); pass_open = 0; } }
 nvn_gpu_cmd rp_xfer_cmd(uint64_t *last) { rp_pass_flush(active); *last = serial_no; return active; }
 
-static char profile_json[256];
+static char profile_json[320];
 int s2a_direct_provider_compile_context(struct s2a_direct_compile_context *c) {
     memset(c, 0, sizeof *c); c->session = 4; c->generation = 6; c->direct_abi = 1;
-    snprintf(profile_json, sizeof profile_json, "{\"schema\":\"s2a-direct-profile-v1\",\"profileHash\":\"sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"capabilities\":{\"storageBufferOffsetAlignment\":%u,\"supportsGeometryShader\":%s}}",
+    snprintf(profile_json, sizeof profile_json, "{\"schema\":\"s2a-direct-profile-v1\",\"profileHash\":\"sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"capabilities\":{\"storageBufferOffsetAlignment\":%u,\"supportsGeometryShader\":%s,\"reduceShaderPrecision\":false}}",
              profile_align, g_dev.core_features.geometryShader ? "true" : "false");
     c->profile_json = profile_json; c->profile_bytes = strlen(profile_json);
     c->profile_hash = "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";   // 同 profile_json 里的 profileHash（计算请求核二者一致）
@@ -170,13 +179,16 @@ static int write_container(const char *dir, struct rec *r, int n) {
 }
 static uint64_t key64(const uint8_t k[8]) { uint64_t v = 0; for (int i = 0; i < 8; i++) v = v << 8 | k[i]; return v; }
 
-enum { V_WINDOW, V_OLD_ABI, V_BAD_MASK_ID };   // 库里的顶点段：带窗口合同 / 旧库（无合同）/ 掩码 id 指不到常量
+enum { V_WINDOW, V_OLD_ABI, V_BAD_MASK_ID, V_CANON_FIXTURE };   // 库里的顶点段：带窗口合同 / 旧库（无合同）/ 掩码 id 指不到常量
 struct vsrc { char *json; uint8_t *spv; size_t spv_n; char key[17]; };   // 翻译器出的顶点段（_b.json / _b.spv）与它原来的程序键
 static struct vsrc syn, psrc, csrc;
 static struct vsrc gs_vs, gsrc[3];
 static const int gs_topologies[3] = {0, 1, 3};   // LibPack InputTopology：点、线、三角
 static const int gs_prims[3] = {NVN_DRAW_PRIMITIVE_POINTS, NVN_DRAW_PRIMITIVE_LINES, NVN_DRAW_PRIMITIVE_TRIANGLES};
-static uint8_t *fs_spv, *vs_triv_spv; static size_t fs_n, vs_triv_n;
+static uint8_t *fs_spv, *vs_triv_spv, *fs_unmatched_spv;
+static size_t fs_n, vs_triv_n, fs_unmatched_n;
+static const char canon_unmatched_key[] = "0000000000000001";
+static const char canon_fallback_key[] = "0000000000000002";
 // 判据用的不变量：读回夹具里每个字都是 xorshift 出来的伪随机数，撞上期望值的概率 2^-32
 static uint32_t rng = 0x9e3779b9u;
 static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
@@ -196,7 +208,8 @@ static int load_vsrc(struct vsrc *v, const char *dir, const char *keyfile, const
 // 写一份顶点、片元及可选几何阶段的出包库，设成本局的资源根。
 static void make_library(const char *tag, const struct vsrc *v, int variant, int gs) {
     char root[1024], dir[1100];
-    snprintf(root, sizeof root, "%s/lp-%s", case_dir, tag); mkdir(root, 0700);
+    snprintf(root, sizeof root, "%s/%s%s", case_dir, variant == V_CANON_FIXTURE ? "" : "lp-", tag);
+    mkdir(root, 0700);
     snprintf(dir, sizeof dir, "%s/shaders", root); mkdir(dir, 0700);
     snprintf(dir, sizeof dir, "%s/shaders/direct", root); mkdir(dir, 0700);
     snprintf(dir, sizeof dir, "%s/shaders/direct/b-%s-vk", root, DMSH_CHAIN); mkdir(dir, 0700);
@@ -209,21 +222,33 @@ static void make_library(const char *tag, const struct vsrc *v, int variant, int
     if (variant == V_BAD_MASK_ID) { char *p = strstr(jvs, "\"ssbo_window_mask\":"); CHECK(p != NULL, "%s: mask field present in template", tag); if (p) strcpy(p, "\"ssbo_window_mask\":99999}"); }
     snprintf(jfs, sizeof jfs, "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":[],\"ssbo_window_abi\":1}", hx[1]);
     const int t = gs >= 0 ? gs_topologies[gs] : 0;
-    struct rec r[6] = {
+    struct rec r[8] = {
         {key64(guest_keys[stage]), gs >= 0 ? 112 + t : 1, (const uint8_t *)jvs, strlen(jvs)},
         {key64(guest_keys[stage]), gs >= 0 ? 120 + t : 52, v->spv, v->spv_n},
         {key64(guest_keys[1]), 1, (const uint8_t *)jfs, strlen(jfs)}, {key64(guest_keys[1]), 52, fs_spv, fs_n},
     };
-    char *gs_vs_json = NULL;
+    char *other_vs_json = NULL, unmatched_json[256];
+    int nrec = 4;
     if (gs >= 0) {
-        gs_vs_json = strdup(gs_vs.json);
-        for (char *p = gs_vs_json; (p = strstr(p, gs_vs.key)); p += 16) memcpy(p, hx[0], 16);
-        r[4] = (struct rec){key64(guest_keys[0]), 1, (const uint8_t *)gs_vs_json, strlen(gs_vs_json)};
+        other_vs_json = strdup(gs_vs.json);
+        for (char *p = other_vs_json; (p = strstr(p, gs_vs.key)); p += 16) memcpy(p, hx[0], 16);
+        r[4] = (struct rec){key64(guest_keys[0]), 1, (const uint8_t *)other_vs_json, strlen(other_vs_json)};
         r[5] = (struct rec){key64(guest_keys[0]), 52, gs_vs.spv, gs_vs.spv_n};
+        nrec = 6;
+    } else if (variant == V_CANON_FIXTURE) {
+        snprintf(unmatched_json, sizeof unmatched_json,
+                 "{\"stage\":\"ps\",\"dm_ctl\":\"%s\",\"bindings\":[]}", canon_unmatched_key);
+        r[4] = (struct rec){1, 1, (const uint8_t *)unmatched_json, strlen(unmatched_json)};
+        r[5] = (struct rec){1, 52, fs_unmatched_spv, fs_unmatched_n};
+        other_vs_json = strdup(syn.json);
+        for (char *p = other_vs_json; (p = strstr(p, syn.key)); p += 16) memcpy(p, canon_fallback_key, 16);
+        r[6] = (struct rec){2, 1, (const uint8_t *)other_vs_json, strlen(other_vs_json)};
+        r[7] = (struct rec){2, 52, syn.spv, syn.spv_n};
+        nrec = 8;
     }
-    CHECK(write_container(dir, r, gs >= 0 ? 6 : 4) == 0, "%s: library container written", tag);
+    CHECK(write_container(dir, r, nrec) == 0, "%s: library container written", tag);
     free(jvs);
-    free(gs_vs_json);
+    free(other_vs_json);
     setenv("S2A_SHADER_REVISION_ROOT", root, 1); unsetenv("S2A_DIRECT_CACHE_DIR");
 }
 // 能力要在开后端之前改：fill_caps 在 open 时取一次
@@ -423,8 +448,537 @@ static struct result run_cs_case(const char *tag, uint32_t dev_align, uint32_t r
     return res;
 }
 
+static int receipt_override, receipt_queries, receipt_sizes;
+static struct nvk_driver_cache_status receipt;
+int __real_nvn_gpu_vk_pipe_cache_status(struct nvk_driver_cache_status *, int);
+void __real_nvn_gpu_vk_pipe_cache_flush(uint64_t);
+int __wrap_nvn_gpu_vk_pipe_cache_status(struct nvk_driver_cache_status *out, int measure) {
+    if (!receipt_override) return __real_nvn_gpu_vk_pipe_cache_status(out, measure);
+    receipt_queries++;
+    receipt_sizes += measure != 0;
+    *out = receipt;
+    if (!measure) out->live_bytes = 0;
+    return 1;
+}
+void __wrap_nvn_gpu_vk_pipe_cache_flush(uint64_t deadline) {
+    if (!receipt_override) __real_nvn_gpu_vk_pipe_cache_flush(deadline);
+}
+
+static int g_canon_warm = -1;
+int nvn_plat_flag(const char *name, int def) {
+    if (g_canon_warm >= 0 && !strcmp(name, "nvk_libpack_gfx_warm")) return g_canon_warm;
+    return fixture_plat_flag(name, def);
+}
+
+static int canon_test_stopping(void *unused) { (void)unused; return 0; }
+
+static int canon_capture, canon_expect_dcc, canon_skipped_old;
+static unsigned canon_dcc, canon_depth, canon_d32f, canon_specialized, canon_remapped;
+static VkRenderPass canon_depth_pass[4];
+static unsigned canon_depth_pass_count;
+static int canon_capture_recipes, canon_fail_rg16;
+static struct {
+    VkRenderPass pass;
+    VkFormat format[8];
+    unsigned active, depth, sparse, zero_rt, rg16_blend, injected_failure;
+    unsigned inst_full, inst_pruned;
+} canon_recipes;
+VKAPI_ATTR VkResult VKAPI_CALL __real_vkCreateRenderPass(VkDevice, const VkRenderPassCreateInfo *,
+                                                          const VkAllocationCallbacks *, VkRenderPass *);
+VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateRenderPass(VkDevice device, const VkRenderPassCreateInfo *ci,
+                                                          const VkAllocationCallbacks *a, VkRenderPass *out) {
+    const VkResult result = __real_vkCreateRenderPass(device, ci, a, out);
+    if (canon_capture && result == VK_SUCCESS && ci->subpassCount) {
+        const VkAttachmentReference *depth = ci->pSubpasses[0].pDepthStencilAttachment;
+        if (depth && depth->attachment < ci->attachmentCount &&
+            ci->pAttachments[depth->attachment].format == VK_FORMAT_D32_SFLOAT) {
+            CHECK(canon_depth_pass_count < 4, "graphics Canon depth pass capture capacity");
+            if (canon_depth_pass_count < 4) canon_depth_pass[canon_depth_pass_count++] = *out;
+        }
+    }
+    if (canon_capture_recipes && result == VK_SUCCESS && ci->subpassCount) {
+        const VkSubpassDescription *subpass = &ci->pSubpasses[0];
+        canon_recipes.pass = *out;
+        canon_recipes.active = 0;
+        canon_recipes.depth = subpass->pDepthStencilAttachment &&
+            subpass->pDepthStencilAttachment->attachment != VK_ATTACHMENT_UNUSED;
+        for (unsigned i = 0; i < subpass->colorAttachmentCount; ++i) {
+            const uint32_t attachment = subpass->pColorAttachments[i].attachment;
+            if (attachment == VK_ATTACHMENT_UNUSED) continue;
+            canon_recipes.active |= 1u << i;
+            canon_recipes.format[i] = ci->pAttachments[attachment].format;
+        }
+    }
+    return result;
+}
+void nvn_plat_log(int level, const char *cls, const char *message) {
+    if (!strcmp(message, "libpack_gfx_canon skipped=no_shader_pairs_or_manifest candidates=0")) canon_skipped_old++;
+    if (canon_capture && !strncmp(message, "libpack_gfx_canon warm ", 22)) {
+        const char *p = strstr(message, " zremap=");
+        if (p) canon_remapped = (unsigned)strtoul(p + 8, NULL, 10);
+    }
+    fixture_plat_log(level, cls, message);
+}
+static VkShaderModule canon_base_fs;
+VKAPI_ATTR VkResult VKAPI_CALL __wrap_vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t n,
+        const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *out) {
+    if (canon_capture) for (uint32_t i = 0; i < n; ++i) {
+        const VkBaseInStructure *next = ci[i].pViewportState->pNext;
+        for (; next; next = next->pNext) {
+            if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT) {
+                const VkPipelineViewportDepthClipControlCreateInfoEXT *dcc = (const void *)next;
+                canon_dcc += dcc->negativeOneToOne != VK_FALSE;
+            }
+        }
+        for (unsigned pass = 0; pass < canon_depth_pass_count; pass++)
+            if (canon_depth_pass[pass] == ci[i].renderPass) { canon_d32f++; break; }
+        const VkPipelineDepthStencilStateCreateInfo *ds = ci[i].pDepthStencilState;
+        canon_depth += ds->depthTestEnable && ds->depthWriteEnable && ds->depthCompareOp == VK_COMPARE_OP_LESS_OR_EQUAL;
+        for (uint32_t st = 0; st < ci[i].stageCount; ++st) {
+            const VkPipelineShaderStageCreateInfo *stage = &ci[i].pStages[st];
+            if (stage->stage != VK_SHADER_STAGE_FRAGMENT_BIT) continue;
+            const VkSpecializationInfo *sp = stage->pSpecializationInfo;
+            if (!sp) canon_base_fs = stage->module;
+            else if (sp->dataSize == sizeof(uint32_t) && sp->mapEntryCount == 1) {
+                uint32_t mask;
+                memcpy(&mask, sp->pData, sizeof mask);
+                canon_specialized += mask == 1 && canon_base_fs && stage->module != canon_base_fs;
+            }
+        }
+    }
+    if (canon_capture_recipes) for (uint32_t i = 0; i < n; ++i) {
+        if (ci[i].renderPass != canon_recipes.pass) continue;
+        const VkPipelineColorBlendStateCreateInfo *color = ci[i].pColorBlendState;
+        const unsigned active = canon_recipes.active;
+        canon_recipes.sparse += active == 0xa && color && color->attachmentCount == 4 &&
+            color->pAttachments[0].colorWriteMask == 0 && color->pAttachments[2].colorWriteMask == 0;
+        canon_recipes.zero_rt += !active && canon_recipes.depth && (!color || !color->attachmentCount);
+        if (active == 1 && canon_recipes.format[0] == VK_FORMAT_R16G16_UNORM &&
+            color && color->pAttachments[0].blendEnable &&
+            color->pAttachments[0].srcColorBlendFactor == VK_BLEND_FACTOR_SRC_ALPHA &&
+            color->pAttachments[0].dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA) {
+            canon_recipes.rg16_blend++;
+            if (canon_fail_rg16 && n == 1) {
+                canon_recipes.injected_failure++;
+                out[0] = VK_NULL_HANDLE;
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+        }
+        const VkPipelineVertexInputStateCreateInfo *vertex = ci[i].pVertexInputState;
+        if (!vertex || vertex->vertexBindingDescriptionCount != 2 || vertex->vertexAttributeDescriptionCount != 2)
+            continue;
+        const VkVertexInputBindingDescription *b = vertex->pVertexBindingDescriptions;
+        const VkVertexInputAttributeDescription *a = vertex->pVertexAttributeDescriptions;
+        if (b[0].binding != 0 || b[0].inputRate != VK_VERTEX_INPUT_RATE_VERTEX || b[0].stride != 8 ||
+            b[1].binding != 1 || b[1].inputRate != VK_VERTEX_INPUT_RATE_INSTANCE || b[1].stride != 16 ||
+            a[0].location != 0 || a[0].binding != 0 || a[0].offset ||
+            a[1].location != 2 || a[1].binding != 1 || a[1].offset)
+            continue;
+        canon_recipes.inst_full += active == 3;
+        canon_recipes.inst_pruned += active == 1;
+    }
+    return fixture_create_graphics(device, cache, n, ci, a, out);
+}
+
+static unsigned canon_destroyed;
+VKAPI_ATTR void VKAPI_CALL __real_vkDestroyPipeline(VkDevice, VkPipeline, const VkAllocationCallbacks *);
+VKAPI_ATTR void VKAPI_CALL __wrap_vkDestroyPipeline(VkDevice device, VkPipeline pipe, const VkAllocationCallbacks *a) {
+    __atomic_fetch_add(&canon_destroyed, 1, __ATOMIC_RELAXED);
+    __real_vkDestroyPipeline(device, pipe, a);
+}
+
+static void test_gfx_canon(void) {
+    if (!open_session("graphics Canon", 16, 16)) return;
+    const char *original_dir = case_dir;
+    char tmp[1024], cache[1100], marks[1120];
+    snprintf(tmp, sizeof tmp, "%s/canon-XXXXXX", case_dir);
+    if (!mkdtemp(tmp)) { CHECK(0, "graphics Canon scratch directory"); close_session("graphics Canon"); return; }
+    case_dir = tmp;
+    char trivial_json[] = "{\"stage\":\"vs\",\"dm_ctl\":\"0000000000000003\",\"bindings\":[],\"vertex_inputs\":[]}";
+    const struct vsrc trivial = {.json = trivial_json, .spv = vs_triv_spv, .spv_n = vs_triv_n,
+                                 .key = "0000000000000003"};
+    make_library("sha256-cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", &trivial, V_CANON_FIXTURE, -1);
+    snprintf(cache, sizeof cache, "%s/cache", tmp);
+    snprintf(marks, sizeof marks, "%s/libpack-gfx-canon", cache);
+    CHECK(mkdir(cache, 0700) == 0 && setenv("S2A_DIRECT_CACHE_DIR", cache, 1) == 0,
+          "graphics Canon private cache directory");
+    receipt_override = 1;
+    receipt = (struct nvk_driver_cache_status){.epoch = 9, .persistent = 1, .live_bytes = 32, .saved_digest = {0x43}};
+    char vs[17], fs[17], path[1200];
+    for (int i = 0; i < 8; i++) {
+        snprintf(vs + 2 * i, 3, "%02x", guest_keys[0][i]);
+        snprintf(fs + 2 * i, 3, "%02x", guest_keys[1][i]);
+    }
+    const char *root = getenv("S2A_SHADER_REVISION_ROOT");
+    struct nvk_gfx_warm_plan *old = NULL;
+    const int old_queries = receipt_queries, old_skip = canon_skipped_old;
+    const unsigned old_pipes = g_plc_rec.gp;
+    CHECK(nvk_gfx_warm_begin(&old, canon_test_stopping, NULL) == 0 && !old,
+          "graphics Canon revision with no pairs or manifest returns no plan");
+    CHECK(receipt_queries == old_queries && g_plc_rec.gp == old_pipes,
+          "graphics Canon without inputs does not query cache or build a pipeline");
+    CHECK(canon_skipped_old == old_skip + 1, "graphics Canon names both missing inputs");
+    nvk_gfx_warm_end(old);
+    char manifest_path[1200];
+    snprintf(manifest_path, sizeof manifest_path, "%s/shaders/direct/pso_manifest.tsv", root);
+    FILE *manifest = fopen(manifest_path, "w");
+    CHECK(manifest, "graphics Canon manifest pair file");
+    if (manifest) {
+        unsigned char row[432] = {0};
+        snprintf((char *)row, 24, "%s_b", vs);
+        snprintf((char *)row + 24, 24, "%s_b", fs);
+        row[49] = 1;
+        row[104] = 70; // RGBA8
+        row[136] = 252; // Depth32Float
+        row[144] = 1;
+        row[152] = 15;
+        fputs("R\t", manifest);
+        for (unsigned i = 0; i < sizeof row; i++) fprintf(manifest, "%02x", row[i]);
+        fputc('\n', manifest);
+        fclose(manifest);
+    }
+    CHECK(nvk_gfx_warm_begin(&old, canon_test_stopping, NULL) == 1 && old, "graphics Canon R-only input schedules a pair");
+    nvk_gfx_warm_end(old);
+    old = NULL;
+    snprintf(path, sizeof path, "%s/shaders/direct/shader_pairs.tsv", root);
+    CHECK(mkdir(path, 0700) == 0, "graphics Canon unreadable pair file");
+    CHECK(nvk_gfx_warm_begin(&old, canon_test_stopping, NULL) == 1 && old, "graphics Canon bad pairs allow good manifest");
+    nvk_gfx_warm_end(old);
+    CHECK(rmdir(path) == 0, "graphics Canon removes unreadable pair file");
+    FILE *pairs = fopen(path, "w");
+    CHECK(pairs, "graphics Canon static pair file");
+    if (pairs) {
+        fprintf(pairs, "%s\t%s\n%s\t0000000000000000\n%s\t%s\n%s\t%s\ninvalid\n",
+                vs, fs, vs, vs, canon_unmatched_key, canon_fallback_key, fs);
+        fclose(pairs);
+    }
+    CHECK(nvk_gfx_warm_begin(&old, canon_test_stopping, NULL) == 4 && old, "graphics Canon both inputs dedup shared pairs");
+    nvk_gfx_warm_end(old);
+    CHECK(unlink(manifest_path) == 0, "graphics Canon pairs-only fixture");
+    struct nvk_gfx_warm_plan *plan = NULL;
+    g_canon_warm = 0;
+    CHECK(nvk_gfx_warm_begin(&plan, canon_test_stopping, NULL) == 0 && !plan, "graphics Canon explicit opt-out");
+    nvk_gfx_warm_end(plan);
+    g_canon_warm = -1;
+    const int count = nvk_gfx_warm_begin(&plan, canon_test_stopping, NULL);
+    CHECK(count == 4 && plan, "graphics Canon default-on deduped candidates %d (expected 4)", count);
+    const unsigned gp = g_plc_rec.gp, cached = g_plc_rec.gp_cached;
+    const unsigned destroys = __atomic_load_n(&canon_destroyed, __ATOMIC_RELAXED);
+    const uint64_t hits = s2a_libpack_hits(), misses = s2a_libpack_misses(), rejects = s2a_libpack_rejects();
+    canon_dcc = canon_depth = canon_d32f = canon_specialized = canon_remapped = 0;
+    canon_depth_pass_count = 0;
+    canon_base_fs = VK_NULL_HANDLE;
+    canon_capture = 1;
+    for (int i = 0; i < count; i++) nvk_gfx_warm_build(plan, (size_t)i);
+    receipt.created = 4;
+    receipt.live_bytes = receipt.saved_bytes = 32768;
+    nvk_gfx_warm_finished(plan);
+    canon_capture = 0;
+    nvk_gfx_warm_persist(plan);
+    CHECK(access(marks, F_OK) != 0, "graphics Canon no marker for uncommitted generation");
+    receipt.committed = 4;
+    receipt.epoch++;
+    nvk_gfx_warm_persist(plan);
+    CHECK(access(marks, F_OK) != 0, "graphics Canon rejects a replaced cache generation");
+    receipt.epoch--;
+    receipt.partial = 1;
+    nvk_gfx_warm_persist(plan);
+    CHECK(access(marks, F_OK) != 0, "graphics Canon no marker for partial generation");
+    receipt.partial = 0;
+    nvk_gfx_warm_persist(plan);
+    CHECK(access(marks, F_OK) == 0, "graphics Canon complete generation publishes marker");
+    nvk_gfx_warm_end(plan);
+    const unsigned built = g_plc_rec.gp - gp, shared = g_plc_rec.gp_cached - cached;
+    const unsigned destroyed = __atomic_load_n(&canon_destroyed, __ATOMIC_RELAXED) - destroys;
+    printf("graphics Canon: candidates=%d created=%u shared_cache=%u destroyed=%u\n", count, built, shared, destroyed);
+    CHECK(destroyed == built, "graphics Canon immediately destroys all %u temporary pipelines", built);
+    CHECK(hits == s2a_libpack_hits() && misses == s2a_libpack_misses() && rejects == s2a_libpack_rejects(),
+          "graphics Canon leaves runtime library counters unchanged");
+    CHECK(built == shared, "graphics Canon uses the live shared Vulkan pipeline cache (%u/%u)", shared, built);
+    CHECK(built == 4, "graphics Canon emits base and NaN guard pipelines, including fallback (got %u)", built);
+    CHECK(canon_depth == 4 && canon_d32f == 4,
+          "graphics Canon matches depth test/write/compare and D32F attachment (%u/%u of 4)", canon_depth, canon_d32f);
+    printf("graphics Canon DCC=%d negative-one-to-one=%u d32f=%u zremap=%u nan_guard=%u\n",
+           canon_expect_dcc, canon_dcc, canon_d32f, canon_remapped, canon_specialized);
+    CHECK(canon_dcc == (unsigned)(canon_expect_dcc ? 4 : 0), "graphics Canon depth clip control matches (%u)", canon_dcc);
+    CHECK(canon_specialized == 2, "graphics Canon needs a rewritten FS and mask specialization (%u)", canon_specialized);
+    CHECK(canon_remapped == (canon_expect_dcc ? 0u : 2u), "graphics Canon rewrites both VS variants without DCC (%u)", canon_remapped);
+    receipt.epoch++;
+    receipt.loaded_bytes = receipt.saved_bytes;
+    receipt.created = receipt.committed = 0;
+    const int saved_sizes = receipt_sizes;
+    const unsigned saved_pipes = g_plc_rec.gp;
+    CHECK(nvk_gfx_warm_begin(&plan, canon_test_stopping, NULL) == 0 && !plan,
+          "graphics Canon reopens the complete saved blob");
+    CHECK(receipt_sizes == saved_sizes && g_plc_rec.gp == saved_pipes,
+          "graphics Canon receipt hit avoids building pipelines and measuring the driver cache");
+    printf("graphics Canon receipt hit: prebuild=%u driver-size-queries=%d\n",
+           g_plc_rec.gp - saved_pipes, receipt_sizes - saved_sizes);
+    nvk_gfx_warm_end(plan);
+    receipt.saved_digest[0] ^= 1;
+    CHECK(nvk_gfx_warm_begin(&plan, canon_test_stopping, NULL) == count && plan,
+          "graphics Canon rejects a changed cache digest");
+    nvk_gfx_warm_end(plan);
+    receipt.saved_digest[0] ^= 1;
+    receipt.partial = 1;
+    CHECK(nvk_gfx_warm_begin(&plan, canon_test_stopping, NULL) == count && plan,
+          "graphics Canon rejects a partial loaded blob");
+    nvk_gfx_warm_end(plan);
+    receipt_override = 0;
+    unsetenv("S2A_DIRECT_CACHE_DIR");
+    case_dir = original_dir;
+    g_canon_warm = -1;
+    close_session("graphics Canon");
+}
+
+enum { CANON_RECORD_BYTES = 432, CANON_ROW_BYTES = 866 };
+
+static void canon_record(uint8_t row[CANON_RECORD_BYTES], const char *vs, const char *fs) {
+    memset(row, 0, CANON_RECORD_BYTES);
+    snprintf((char *)row, 24, "%s_b", vs);
+    snprintf((char *)row + 24, 24, "%s_b", fs);
+    row[49] = 1;
+    row[136] = 252;
+}
+
+static void canon_row_hex(char row[CANON_ROW_BYTES + 2], const uint8_t b[CANON_RECORD_BYTES]) {
+    static const char digit[] = "0123456789abcdef";
+    row[0] = 'R'; row[1] = '\t';
+    for (unsigned i = 0; i < CANON_RECORD_BYTES; ++i) {
+        row[2 + i * 2] = digit[b[i] >> 4];
+        row[3 + i * 2] = digit[b[i] & 15];
+    }
+    row[CANON_ROW_BYTES] = '\n'; row[CANON_ROW_BYTES + 1] = '\0';
+}
+
+static void test_canon_decode(const char *manifest_path) {
+    FILE *f = fopen(manifest_path, "r");
+    CHECK(f, "graphics Canon can open the real manifest");
+    if (!f) return;
+    struct canon_recipe_hint hint;
+    uint8_t key[2][8];
+    char *row = NULL;
+    size_t cap = 0, seen = 0, kept = 0, instanced = 0, blended = 0;
+    ssize_t len;
+    while ((len = getline(&row, &cap, f)) >= 0) {
+        if (len < 2 || row[0] != 'R' || row[1] != '\t') continue;
+        ++seen;
+        while (len && (row[len - 1] == '\n' || row[len - 1] == '\r')) --len;
+        const enum canon_row result = canon_recipe_row(row, (size_t)len, key, &hint);
+        CHECK(result == CANON_ROW_RECIPE, "graphics Canon recorded row %zu decodes (status %d)", seen, result);
+        if (result != CANON_ROW_RECIPE) continue;
+        ++kept;
+        instanced += hint.inst_locs != 0;
+        blended += hint.blend_en != 0;
+    }
+    const int io_failed = ferror(f);
+    fclose(f);
+    free(row);
+    printf("graphics Canon recorded ABI: r_seen=%zu r_kept=%zu instanced=%zu blended=%zu\n",
+           seen, kept, instanced, blended);
+    CHECK(!io_failed && seen == 546 && kept == seen && instanced == 35, "graphics Canon recorded manifest coverage");
+
+    const char vs[] = "0000000000000003", fs[] = "0000000000000004";
+    uint8_t b[CANON_RECORD_BYTES];
+    char hex[CANON_ROW_BYTES + 2];
+    canon_record(b, vs, fs);
+    b[108] = 115; // RGBA16F at slot 1
+    b[148] = 2;
+    b[152] = 0x70;
+    put64(b + 168, UINT64_C(5) << 3 | UINT64_C(6) << 10 | UINT64_C(2) << 17 |
+                   UINT64_C(6) << 24 | UINT64_C(1) << 31 | UINT64_C(1) << 34);
+    put32(b + 224, 1u | 1u << 27);
+    put32(b + 228, 1u | 16u << 27); // Out-of-range stream.
+    put32(b + 232, 1u << 27);      // No attribute format.
+    b[300] = 2; // Stream 1 divisor 2, zero stride.
+    canon_row_hex(hex, b);
+    CHECK(canon_recipe_row(hex, CANON_ROW_BYTES, key, &hint) == CANON_ROW_RECIPE &&
+          hint.inst_locs == 1 && hint.blend_en == 2 && hint.dfmt == NVN_FORMAT_DEPTH32F &&
+          canon_active_slots(&hint) == 2 && canon_nan_guard_slots(&hint) == 2,
+          "graphics Canon decodes LE fields, sparse RGBA16F guard and valid instance stream");
+    CHECK(canon_recipe_row(hex, CANON_ROW_BYTES - 1, key, &hint) == CANON_ROW_MALFORMED, "graphics Canon rejects short hex");
+    hex[20] = 'z';
+    CHECK(canon_recipe_row(hex, CANON_ROW_BYTES, key, &hint) == CANON_ROW_MALFORMED, "graphics Canon rejects bad hex");
+
+    static const struct { unsigned offset; uint8_t value; enum canon_row result; } mutations[] = {
+        {95, 1, CANON_ROW_MALFORMED}, {103, 1, CANON_ROW_MALFORMED}, {431, 1, CANON_ROW_MALFORMED},
+        {18, 'x', CANON_ROW_MALFORMED}, {49, 2, CANON_ROW_MALFORMED}, {24, 0, CANON_ROW_VS_ONLY},
+        {50, 1, CANON_ROW_PASS_FLAGS}, {51, 1, CANON_ROW_PASS_FLAGS}, {144, 2, CANON_ROW_PASS_FLAGS},
+        {156, 1, CANON_ROW_PASS_FLAGS}, {157, 1, CANON_ROW_PASS_FLAGS},
+        {158, 1, CANON_ROW_PASS_FLAGS}, {159, 1, CANON_ROW_PASS_FLAGS},
+        {172, 0x24, CANON_ROW_ADV_BLEND}, {168, 0x80, CANON_ROW_SRC1},
+        {168, 0, CANON_ROW_BAD_BLEND}, {104, 252, CANON_ROW_FORMAT_CLASS}, {104, 128, CANON_ROW_UNMAPPED},
+    };
+    for (size_t i = 0; i < sizeof mutations / sizeof mutations[0]; ++i) {
+        const unsigned at = mutations[i].offset;
+        const uint8_t old = b[at];
+        b[at] = mutations[i].value;
+        canon_row_hex(hex, b);
+        CHECK(canon_recipe_row(hex, CANON_ROW_BYTES, key, &hint) == mutations[i].result,
+              "graphics Canon records rejection for mutation at byte %u", at);
+        b[at] = old;
+    }
+}
+
+static void test_gfx_canon_recipes(void) {
+    if (!open_session("graphics Canon recipes", 16, 16)) return;
+    char tmp[1024], root[1100], path[1200];
+    const char revision[] = "sha256-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    snprintf(tmp, sizeof tmp, "%s/canon-recipes-XXXXXX", case_dir);
+    if (!mkdtemp(tmp)) { CHECK(0, "graphics Canon recipes scratch directory"); goto done; }
+    snprintf(root, sizeof root, "%s/%s", tmp, revision);
+    CHECK(mkdir(root, 0700) == 0, "graphics Canon recipe revision directory");
+    snprintf(path, sizeof path, "%s/shaders", root); mkdir(path, 0700);
+    snprintf(path, sizeof path, "%s/shaders/direct", root); mkdir(path, 0700);
+    snprintf(path, sizeof path, "%s/shaders/direct/b-%s-vk", root, DMSH_CHAIN); mkdir(path, 0700);
+    const char vs[] = "0000000000000003", mrt[] = "0000000000000004";
+    const char depth[] = "0000000000000005", rgba[] = "0000000000000006";
+    const char *names[] = {vs, mrt, depth, rgba};
+    const char *files[] = {"libpack_canon_attrs.vert", "libpack_canon_mrt.frag",
+                           "libpack_canon_depth.frag", "libpack_window.frag"};
+    char json[4][180], stage_path[1200];
+    struct rec records[8] = {0};
+    for (unsigned i = 0; i < 4; ++i) {
+        snprintf(json[i], sizeof json[i], "{\"stage\":\"%s\",\"dm_ctl\":\"%s\",\"bindings\":[]%s}", i ? "ps" : "vs",
+                 names[i], i ? "" : ",\"vertex_inputs\":[{\"location\":0},{\"location\":2}]");
+        snprintf(stage_path, sizeof stage_path, "%s/%s.spv", case_dir, files[i]);
+        size_t size = 0;
+        const uint8_t *spv = read_file(stage_path, &size);
+        CHECK(spv, "graphics Canon fixture shader %s", files[i]);
+        const uint64_t key = strtoull(names[i], NULL, 16);
+        records[2 * i] = (struct rec){key, 1, (const uint8_t *)json[i], strlen(json[i])};
+        records[2 * i + 1] = (struct rec){key, 52, spv, size};
+    }
+    const int packed = write_container(path, records, 8);
+    for (unsigned i = 0; i < 4; ++i) free((void *)records[2 * i + 1].d);
+    CHECK(!packed, "graphics Canon recipe library");
+    if (packed) goto done;
+    setenv("S2A_SHADER_REVISION_ROOT", root, 1);
+    char pairs_path[1200];
+    snprintf(pairs_path, sizeof pairs_path, "%s/shaders/direct/shader_pairs.tsv", root);
+    FILE *pairs = fopen(pairs_path, "w");
+    CHECK(pairs, "graphics Canon pairs-only fixture");
+    if (!pairs) goto done;
+    fprintf(pairs, "%s\t%s\n", vs, mrt);
+    fclose(pairs);
+    struct nvk_gfx_warm_plan *plan = NULL;
+    int count = nvk_gfx_warm_begin(&plan, canon_test_stopping, NULL);
+    CHECK(count == 1 && plan, "graphics Canon pairs-only input enters warm planner");
+    memset(&canon_recipes, 0, sizeof canon_recipes);
+    canon_capture_recipes = 1;
+    nvk_gfx_warm_build(plan, 0);
+    canon_capture_recipes = 0;
+    nvk_gfx_warm_end(plan);
+    CHECK(canon_recipes.sparse == 1, "graphics Canon pairs-only leaves undeclared MRT slots unused");
+    CHECK(unlink(pairs_path) == 0, "graphics Canon removes pair file before R-only run");
+
+    char manifest_path[1200];
+    snprintf(manifest_path, sizeof manifest_path, "%s/shaders/direct/pso_manifest.tsv", root);
+    FILE *manifest = fopen(manifest_path, "w");
+    CHECK(manifest, "graphics Canon streaming R-only fixture");
+    if (!manifest) goto done;
+    uint8_t b[CANON_RECORD_BYTES];
+    char row[CANON_ROW_BYTES + 2];
+    canon_record(b, vs, rgba);
+    b[104] = b[108] = 70;
+    b[152] = 0xf;
+    put32(b + 232, 1u | 1u << 27);
+    put32(b + 252, 1u | 1u << 27);
+    b[300] = 1;
+    canon_row_hex(row, b);
+    // >16 MiB, with repeated valid data and a real record after the old limit.
+    for (unsigned i = 0; i < 19500; ++i) fputs(row, manifest);
+    put32(b + 252, 0);  // Unreflected location 7 must not make a second DCC recipe.
+    b[104] = 71;        // A non-blended format does not change either driver key.
+    canon_row_hex(row, b);
+    fputs(row, manifest);
+    canon_record(b, vs, rgba);
+    b[104] = 60;
+    b[148] = 1;
+    b[152] = 0xf;
+    put64(b + 160, UINT64_C(5) << 3 | UINT64_C(6) << 10 | UINT64_C(2) << 17 |
+                   UINT64_C(6) << 24 | UINT64_C(1) << 31 | UINT64_C(1) << 34);
+    canon_row_hex(row, b);
+    fputs(row, manifest);
+    canon_record(b, vs, depth);
+    canon_row_hex(row, b);
+    fputs(row, manifest);
+    canon_record(b, vs, mrt);
+    b[108] = b[116] = 70;
+    b[152] = b[153] = 0xf0;
+    canon_row_hex(row, b);
+    fputs(row, manifest);
+    CHECK(!fclose(manifest), "graphics Canon writes the >16 MiB manifest");
+    count = nvk_gfx_warm_begin(&plan, canon_test_stopping, NULL);
+    CHECK(count == 3 && plan, "graphics Canon streams R-only data beyond 16 MiB (pairs=%d)", count);
+    memset(&canon_recipes, 0, sizeof canon_recipes);
+    canon_capture_recipes = 1;
+    const unsigned gp = g_plc_rec.gp;
+    for (int i = 0; i < count; ++i) nvk_gfx_warm_build(plan, (size_t)i);
+    canon_capture_recipes = 0;
+    nvk_gfx_warm_finished(plan);
+    nvk_gfx_warm_end(plan);
+    const unsigned built = g_plc_rec.gp - gp;
+    printf("graphics Canon recipes: dcc=%d built=%u sparse=%u zero_rt=%u rg16_blend=%u inst_mask03=%u inst_mask01=%u\n",
+           canon_expect_dcc, built, canon_recipes.sparse, canon_recipes.zero_rt,
+           canon_recipes.rg16_blend, canon_recipes.inst_full, canon_recipes.inst_pruned);
+    CHECK(canon_recipes.sparse == 1, "graphics Canon preserves recorded sparse slots 1,3");
+    CHECK(canon_recipes.zero_rt == 1, "graphics Canon 0-RT uses the recorded depth attachment");
+    CHECK(canon_recipes.rg16_blend == 1, "graphics Canon keeps the exact RG16 blend state");
+    CHECK(canon_recipes.inst_full == 1, "graphics Canon keeps instanced and per-vertex bindings");
+    CHECK(canon_recipes.inst_pruned == (unsigned)!canon_expect_dcc,
+          "graphics Canon Mali alone warms drop_unwritten mask 0x01");
+    CHECK(built == (unsigned)(canon_expect_dcc ? 4 : 5), "graphics Canon dedups driver recipes (built=%u)", built);
+
+    // The RG16 pipeline shares its VS/FS pair with a successful instanced
+    // recipe. A committed driver blob must not certify that partial pair.
+    char cache[1100], marks[1200];
+    snprintf(cache, sizeof cache, "%s/partial-pair-cache", tmp);
+    snprintf(marks, sizeof marks, "%s/libpack-gfx-canon", cache);
+    CHECK(mkdir(cache, 0700) == 0 && setenv("S2A_DIRECT_CACHE_DIR", cache, 1) == 0,
+          "graphics Canon mixed-result private cache directory");
+    receipt_override = 1;
+    receipt = (struct nvk_driver_cache_status){.epoch = 19, .persistent = 1, .live_bytes = 32, .saved_digest = {0x51}};
+    count = nvk_gfx_warm_begin(&plan, canon_test_stopping, NULL);
+    CHECK(count == 3 && plan, "graphics Canon mixed-result fixture schedules all pairs");
+    memset(&canon_recipes, 0, sizeof canon_recipes);
+    canon_capture_recipes = canon_fail_rg16 = 1;
+    const unsigned before_partial = g_plc_rec.gp;
+    for (int i = 0; i < count; ++i) nvk_gfx_warm_build(plan, (size_t)i);
+    canon_capture_recipes = canon_fail_rg16 = 0;
+    CHECK(canon_recipes.injected_failure == 1 && canon_recipes.inst_full == 1 &&
+          g_plc_rec.gp - before_partial == built - 1, "graphics Canon RG16 fails while its instanced sibling compiles");
+    receipt.created = receipt.committed = built - 1;
+    receipt.live_bytes = receipt.saved_bytes = 32768;
+    nvk_gfx_warm_finished(plan);
+    nvk_gfx_warm_persist(plan);
+    CHECK(access(marks, F_OK) != 0, "graphics Canon failed sibling recipe prevents completion marker");
+    nvk_gfx_warm_end(plan);
+    receipt_override = 0;
+    unsetenv("S2A_DIRECT_CACHE_DIR");
+
+    manifest = fopen(manifest_path, "w");
+    CHECK(manifest, "graphics Canon fallback-only fixture");
+    if (!manifest) goto done;
+    canon_record(b, vs, mrt);
+    b[50] = 1;
+    canon_row_hex(row, b);
+    fputs(row, manifest);
+    fclose(manifest);
+    count = nvk_gfx_warm_begin(&plan, canon_test_stopping, NULL);
+    CHECK(count == 1 && plan, "graphics Canon downgraded R alone keeps its pair");
+    memset(&canon_recipes, 0, sizeof canon_recipes);
+    canon_capture_recipes = 1;
+    nvk_gfx_warm_build(plan, 0);
+    canon_capture_recipes = 0;
+    nvk_gfx_warm_end(plan);
+    CHECK(canon_recipes.sparse == 1, "graphics Canon warms sparse fallback after R downgrade");
+done:
+    close_session("graphics Canon recipes");
+}
+
 int main(int argc, char **argv) {
-    if (argc != 3) return 2;
+    if (argc != 4) return 2;
     case_dir = argv[1];
     char path[1100];
     if (load_vsrc(&syn, argv[2], "window_vs.key", "_b")) { fprintf(stderr, "stages: window_vs.key / _b.json / _b.spv missing in %s\n", argv[2]); return 2; }
@@ -440,7 +994,9 @@ int main(int argc, char **argv) {
         }
     }
     snprintf(path, sizeof path, "%s/libpack_full.vert.spv", case_dir); vs_triv_spv = read_file(path, &vs_triv_n);
-    if (!fs_spv || !vs_triv_spv) return 2;
+    snprintf(path, sizeof path, "%s/libpack_canon_unmatched.frag.spv", case_dir);
+    fs_unmatched_spv = read_file(path, &fs_unmatched_n);
+    if (!fs_spv || !vs_triv_spv || !fs_unmatched_spv) return 2;
     memset(&guest_program, 0, sizeof guest_program); guest_program.magic = MAGIC('P','R','O','G'); guest_program.serial = 100; guest_program.nstage = 2;
     memset(guest_stages, 0xff, sizeof guest_stages);
     for (unsigned st = 0; st < 3; st++) {
@@ -450,8 +1006,13 @@ int main(int argc, char **argv) {
         if (s2a_source_keep(digest, st, code, sizeof code, ctl, sizeof ctl)) return 2;
         memcpy(guest_keys[st], digest, 8); guest_stages[st] = (uint8_t)st;
     }
+    const char *dcc = getenv("S2A_TEST_CANON_DCC");
+    canon_expect_dcc = !dcc || atoi(dcc) != 0;
+    setenv("debug.s2a.nvk_dcc", canon_expect_dcc ? "1" : "0", 1);
+    setenv("debug.s2a.nvk_pipe_gpl", "0", 1);  // Canon targets the shared monolithic cache.
     char why[256] = {0}; if (s2a_vk_device_create(&g_dev, why, sizeof why)) { fprintf(stderr, "device: %s\n", why); return 2; }
     printf("device: %s (%s)\n", g_dev.properties.deviceName, g_dev.driver_name);
+    CHECK(g_dev.depth_clip_control_enabled == canon_expect_dcc, "Canon fixture DCC capability (%d)", g_dev.depth_clip_control_enabled);
     if (!g_dev.core_features.geometryShader) {
         fprintf(stderr, "FAIL: fixture requires enabled geometryShader\n");
         return 2;
@@ -534,6 +1095,10 @@ int main(int argc, char **argv) {
         struct result b = run_case("profile-mismatch", 64, 256, 4, V_WINDOW, -1);
         CHECK(b.hit == 0 && !b.drew && b.rej == 1, "profile alignment != device alignment: rejected by name (hit %d rejects %d drew %d)", b.hit, b.rej, b.drew);
     }
+    test_gfx_canon();
+    test_canon_decode(argv[3]);
+    test_gfx_canon_recipes();
     s2a_vk_device_destroy(&g_dev, 1);
+    free(fs_unmatched_spv);
     printf("libpack SSBO window: failures=%d\n", g_fail); return g_fail ? 1 : 0;
 }

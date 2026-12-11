@@ -72,6 +72,9 @@ int s2a_libpack_single_combined(const uint8_t *spv, size_t n, uint32_t set, uint
 int s2a_libpack_get(const struct s2a_libpack *lp, const uint8_t key[8], unsigned kind,
                     uint8_t **bytes, size_t *len, char *why, size_t why_size);
 
+// Ordinary _b.spv section, with the same ownership as s2a_libpack_get.
+int s2a_libpack_get_base_spirv(const struct s2a_libpack *lp, const uint8_t key[8], uint8_t **bytes, size_t *len);
+
 // 程序命中：keys[6][8] + stages 位图（只有 vs 0x1、vs+fs 0x3 或 vs+fs+gs 0x7）→ 合成的 s2a-direct-program-v1/v2 字节（malloc，调用方 free）。
 //   每阶段取 _b.json + _b.spv：绑定号 = arg_id×6+阶段号（与 .spv 内烘焙的一致），kind 桶照
 //   _b.json 的语义种类译：cbuf→uniform、tex/samp_tex→texture、img→image、sbuf 系→storage、
@@ -103,6 +106,7 @@ struct s2a_libpack_gfx {
     int zremap;                  // 只改最后一级 VS 的 Position.z，片元库件原样
     int require_ssbo_window;      // 本次绑定需要经验证的窗口合同
     const struct s2a_libpack_color_outputs *color_outputs; // NULL：预热等尚无实绑附件事实的调用方
+    int speculative;             // Canon-only reads do not enter draw-time LibPack counters.
     int static_c0_reads;          // 从图形库模块提取静态驱动常量读集（会话开关）
 };
 uint64_t s2a_libpack_vs_depth_patches(void);

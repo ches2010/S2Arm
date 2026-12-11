@@ -30,6 +30,7 @@
 #include "nvn_diag.h"
 #include "../../android/native/nvn/nvn_warm.h"
 #include "../../android/native/nvn/nvn_vk_prog_warm.h"
+#include "../../android/native/nvn/nvn_vk_gfx_warm.h"
 #include "../../android/native/nvn/nvn_vk_pipe_warm.h"
 #include "../../graphics/nvn/gfx/nvn/nvn_warm.h"   // s2a_warm_progress / s2a_warm_state（两端同一份）
 
@@ -108,7 +109,44 @@ static int64_t now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-int nvk_prog_warm_load(void) { return g_prog_total; }
+static struct nvk_gfx_warm_plan {
+    int (*stopping)(void *);
+    void *user;
+} g_gfx_plan;
+static int g_gfx_test, g_gfx_stop;
+static atomic_int g_gfx_begun, g_gfx_built, g_gfx_finished, g_gfx_persisted, g_gfx_ended;
+
+int nvk_gfx_warm_begin(struct nvk_gfx_warm_plan **out, int (*stopping)(void *), void *user) {
+    *out = NULL;
+    if (!g_gfx_test) return 0;
+    g_gfx_plan = (struct nvk_gfx_warm_plan){stopping, user};
+    *out = &g_gfx_plan;
+    return 2;
+}
+void nvk_gfx_warm_build(struct nvk_gfx_warm_plan *plan, size_t index) {
+    assert(plan == &g_gfx_plan && index == (size_t)atomic_load(&g_gfx_built));
+    atomic_fetch_add(&g_gfx_begun, 1);
+    if (g_gfx_stop)
+        while (!plan->stopping(plan->user)) usleep(1000);
+    atomic_fetch_add(&g_gfx_built, 1);
+}
+void nvk_gfx_warm_finished(struct nvk_gfx_warm_plan *plan) {
+    assert(plan == &g_gfx_plan && atomic_load(&g_gfx_built) == 2);
+    atomic_fetch_add(&g_gfx_finished, 1);
+}
+void nvk_gfx_warm_persist(struct nvk_gfx_warm_plan *plan) {
+    if (!plan) return;
+    assert(plan == &g_gfx_plan && atomic_load(&g_gfx_finished) == 1);
+    atomic_fetch_add(&g_gfx_persisted, 1);
+}
+void nvk_gfx_warm_end(struct nvk_gfx_warm_plan *plan) {
+    if (!plan) return;
+    assert(plan == &g_gfx_plan);
+    atomic_fetch_add(&g_gfx_ended, 1);
+}
+
+int nvk_prog_warm_load(void) {
+    if (g_gfx_test) assert(atomic_load(&g_gfx_finished) == 1); return g_prog_total; }
 int nvk_prog_warm_pending(void) { return g_prog_total - g_prog_taken; }
 int nvk_prog_warm_take(struct nvk_prog_rec *out) {
     if (g_prog_taken >= g_prog_total) return 0;
@@ -418,6 +456,27 @@ static void t_progress_race(void) {
     printf("t_progress_race ok（两个读线程共读 %ld 次，done %ld / total %ld）\n", reads, w.done, w.total);
 }
 
+static void t_libpack_gfx(int stop) {
+    g_gfx_test = 1;
+    g_gfx_stop = stop;
+    nvk_warm_start();
+    if (stop) {
+        int64_t deadline = now_ms() + 3000;
+        while (!atomic_load(&g_gfx_begun) && now_ms() < deadline) usleep(1000);
+        assert(atomic_load(&g_gfx_begun) == 1);
+    } else {
+        s2a_warm_state w;
+        assert(wait_done(12, 3000, &w) && w.total == 12);
+    }
+    assert(nvk_warm_stop() == 0);
+    assert(atomic_load(&g_gfx_built) == (stop ? 1 : 2));
+    assert(atomic_load(&g_gfx_finished) == !stop);
+    assert((atomic_load(&g_gfx_persisted) != 0) == !stop);
+    assert(atomic_load(&g_gfx_ended) == 1);
+    printf("LibPack graphics background: built=%d finished=%d persisted=%d released=1\n",
+           atomic_load(&g_gfx_built), atomic_load(&g_gfx_finished), atomic_load(&g_gfx_persisted));
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);   // 断言跳 abort 时不丢读数行（负对照要看到真实的 Stop 耗时）
     g_nvn_diag = getenv("NVK_TEST_LONGFRAME") ? NVN_DIAG_LONGFRAME : 0;
@@ -425,6 +484,8 @@ int main(void) {
     const char *slow = getenv("NVK_WARM_SLOW_SAVE_US");
     const int delay_us = slow && slow[0] ? atoi(slow) : 0;
     g_flag = off && off[0] == '1' ? 0 : 1;
+    const char *gfx = getenv("NVK_TEST_LIBPACK_GFX");
+    if (gfx) { t_libpack_gfx(!strcmp(gfx, "stop")); return 0; }
     if (getenv("NVK_TEST_PROGRESS")) { t_progress(); printf("nvk warm scheduler test: ok（进度）\n"); return 0; }
     if (getenv("NVK_TEST_PROGRESS_RACE")) { t_progress_race(); printf("nvk warm scheduler test: ok（进度并发）\n"); return 0; }
     if (!g_flag) {

@@ -35,6 +35,10 @@
 #include "nvn/nvn_vk_compute_request.h"
 #include "nvn/nvn_vk_warm_options.h"
 #include "nvn/nvn_vk_pipe_warm.h"   // 管线建累计（rp_shader_tally_window）
+#include "nvn/nvn_vk_gfx_warm.h"
+#include "nvn/nvn_vk_driver_cache.h"
+#include "direct/installed_seed.h"
+#include "nvk_gfx_canon_io.h"
 #include "nvn/nvn_vk_cold_asset.h"
 #include "nvn/nvn_vk_cold_guard.h"
 #include "nvn/nvn_vk_prog_warm.h"   // 跨会话程序清单（note / stats；build 与 quiesce 在本文件实现）
@@ -46,12 +50,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#ifdef S2A_ANDROID_DEBUG_ENV
+#include <unistd.h>
+#include <sys/stat.h>
 #include <errno.h>
+#ifdef S2A_ANDROID_DEBUG_ENV
 #include <fcntl.h>
 #include <sys/file.h>
-#include <sys/stat.h>
-#include <unistd.h>
 #endif
 
 // One atomic linearizes session stop with shader admission. The low bits
@@ -1283,6 +1287,8 @@ static int lp_fixed_binding(const nvn_gpu_layout_ent *ent, const struct fd_stage
 
 struct lp_build_options {
     int fixed, c0_bound, fu_reflection;
+    nvn_gpu_pipe_desc *canon;
+    int canon_unproven;
 };
 
 static struct entry *build_graphics(const uint8_t *bytes, size_t len,
@@ -1305,6 +1311,12 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
             red1("result_stage_mismatch", "compiler result stages do not match request");
             nvn_vk_program_free(&fp); e->failed = 1; return e;
         }
+    }
+    if (opt && opt->canon && !canon_make_desc(&fp, opt->canon, NULL)) {
+        opt->canon_unproven = 1;
+        nvn_vk_program_free(&fp);
+        e->failed = 1;
+        return e;
     }
     if (stages & 0x18u) {
         e->prog.tess = calloc(RP_PROG_STAGES - RP_PROG_INLINE_STAGES, sizeof *e->prog.tess);
@@ -1340,7 +1352,7 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
         uint64_t miss = 0;
         if (!nvn_vk_spirv_link_ok(pre->spirv, pre->spirv_bytes, fp.stage[1].spirv, fp.stage[1].spirv_bytes, &miss)) {
 #ifdef S2A_ANDROID_DEBUG_ENV
-            record_link_refusal(views, nst, miss);
+            if (!(opt && opt->canon)) record_link_refusal(views, nst, miss);
 #endif
             uint64_t k = atomic_fetch_add(&g_lp_link_refused, 1);
             if (k < 4) { char m[200]; snprintf(m, sizeof m, "出包预编程序两段接口对不上：片元读的位置 %#llx 上一段没写（身份 %02x%02x%02x%02x…），这份退回现编",
@@ -1415,7 +1427,7 @@ static struct entry *build_graphics(const uint8_t *bytes, size_t len,
         nvn_gpu_err err = {0};
         nvn_gpu_rc lr = nvn_gpu_shader_load(&src, &e->prog.sh[st], &err);
         if (!nvn_gpu_ok(lr)) { red_load(lr, &src, "shader_load_failed", err.why); e->failed = 1; }
-        else if (st == NVN_GPU_SH_FS && nst == 2) load_cold_fragment(&e->prog, &src);
+        else if (st == NVN_GPU_SH_FS && nst == 2 && !(opt && opt->canon)) load_cold_fragment(&e->prog, &src);
         prog_c1_take(&e->prog, st, views[st].c1, views[st].c1_bytes);
     }
     nvn_vk_program_free(&fp);
@@ -4054,3 +4066,44 @@ int nvk_shader_warm_quiesce(uint32_t budget_ms) {
     pthread_mutex_unlock(&g_progs_mu);
     return busy == 0 ? 0 : 1;
 }
+
+static void lp_warm_marker(char dir[512], uint8_t mark[32], const char *root,
+                           const char *subdir, const char *domain,
+                           const struct nvk_driver_cache_status *cache,
+                           const struct s2a_direct_compile_context *pc) {
+    const char *name = strrchr(root, '/');
+    const char *state = getenv("S2A_DIRECT_CACHE_DIR");
+    if (!state || !state[0] || !cache->persistent || !name || strncmp(name, "/sha256-", 8) ||
+        strlen(name + 8) != 64 || strspn(name + 8, "0123456789abcdef") != 64)
+        return;
+    const int n = snprintf(dir, 512, "%s/%s", state, subdir);
+    if (n < 0 || n >= 512) { dir[0] = 0; return; }
+    // 安装时用清单摘要命名不可变版本。
+    s2a_sha256 sha;
+    s2a_sha256_init(&sha);
+    s2a_sha256_update(&sha, domain, strlen(domain) + 1);
+    s2a_sha256_update(&sha, name + 8, 64);
+    s2a_sha256_update(&sha, cache->uuid, sizeof cache->uuid);
+    s2a_sha256_update(&sha, pc->profile_hash, strlen(pc->profile_hash) + 1);
+    s2a_sha256_update(&sha, pc->translator_closure, strlen(pc->translator_closure) + 1);
+    s2a_sha256_update(&sha, &pc->direct_abi, sizeof pc->direct_abi);
+    s2a_sha256_final(&sha, mark);
+}
+
+static int lp_warm_mark_hit(const char *dir, const uint8_t mark[32], const struct nvk_driver_cache_status *before) {
+    if (!dir[0] || !nvk_driver_cache_loaded_complete(before))
+        return 0;
+    uint8_t *payload = NULL;
+    size_t n = 0;
+    const int found = !s2a_program_cache_load(dir, mark, &payload, &n, NULL, NULL, 0);
+    const int same = found && n == sizeof before->saved_digest && !memcmp(payload, before->saved_digest, n);
+    free(payload);
+    return same;
+}
+
+static int lp_warm_receipt_covers(const struct nvk_driver_cache_status *cache, uint64_t epoch,
+                                  uint64_t generation) {
+    return cache->epoch == epoch && cache->committed >= generation && nvk_driver_cache_blob_complete(cache);
+}
+
+#include "nvk_gfx_canon_warm.inc"

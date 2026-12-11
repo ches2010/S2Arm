@@ -10,6 +10,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -19,6 +20,31 @@ extern "C" {
 #define NVK_DRIVER_CACHE_VERSION 1u
 #define NVK_DRIVER_CACHE_MAX (64u << 20)     // 64 MiB：超过就不落盘/不加载
 #define NVK_DRIVER_CACHE_NAME 64
+
+#define NVK_PIPELINE_CACHE_HEADER_BYTES 32u
+
+struct nvk_driver_cache_status {
+    uint64_t epoch, created, committed;
+    size_t loaded_bytes, saved_bytes, live_bytes;
+    uint8_t uuid[16], saved_digest[32];
+    int persistent, partial;
+};
+// 成功返回 1。measure=0 不向驱动取数，只读已有回执。
+int nvn_gpu_vk_pipe_cache_status(struct nvk_driver_cache_status *out, int measure);
+void nvn_gpu_vk_pipe_cache_flush(uint64_t deadline);
+
+static inline int nvk_driver_cache_blob_complete(const struct nvk_driver_cache_status *cache) {
+    const uint8_t empty[sizeof cache->saved_digest] = {0};
+    return cache->persistent && !cache->partial &&
+           cache->saved_bytes > NVK_PIPELINE_CACHE_HEADER_BYTES && cache->saved_bytes <= NVK_DRIVER_CACHE_MAX &&
+           memcmp(cache->saved_digest, empty, sizeof empty) != 0;
+}
+
+// 回执只适用于驱动实际载入的完整快照。局内写回更换摘要后重新判冷。
+static inline int nvk_driver_cache_loaded_complete(const struct nvk_driver_cache_status *cache) {
+    return cache->epoch && !cache->committed && cache->loaded_bytes == cache->saved_bytes &&
+           nvk_driver_cache_blob_complete(cache);
+}
 
 // <uuid 32 hex>-v<版本>.bin；uuid 为 VkPhysicalDeviceProperties.pipelineCacheUUID。
 int nvk_driver_cache_name(const uint8_t uuid[16], char out[NVK_DRIVER_CACHE_NAME]);
