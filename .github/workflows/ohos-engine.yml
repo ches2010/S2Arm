@@ -71,6 +71,12 @@ jobs:
             ~/ohos-codecs/out
           key: ohos-codecs-v1-26.0.0-${{ hashFiles('ohos/codecs/build.py','services/opus/build.sh','services/vpx/build.sh') }}
 
+      - name: 缓存改写器钉版依赖（Capstone 5.0.7 / LZ4 4.4.5 源码）
+        uses: actions/cache@v4
+        with:
+          path: ~/ohos-rewriter-deps
+          key: ohos-rewriter-deps-v1-${{ hashFiles('runtime/rewriter/prepare_deps.py') }}
+
       - name: 缓存 NuGet 包
         uses: actions/cache@v4
         with:
