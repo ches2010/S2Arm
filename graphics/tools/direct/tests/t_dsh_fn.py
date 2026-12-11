@@ -2,7 +2,7 @@
 # S2A.Dsh 逐函数对照：期望 = 冻结金样（dsh_fn_golden.jsonl，每行一例 {"fn", "args", "want"}），真结果 = C# 移植（dsh_cmp --fn）。补考卷没走到的分支：transform feedback（tf_layout / vs_tf）、
 # VertexA+B 合并（vertex_ab）、层切片几何（gs_slice）、单线程子群改写（spv_single_lane）、绑定解码的各类句柄（decode_tex / const_sampler / decode_ubo_tex / ubo_sampler / c2_array / reflect）、
 # 驱动段读取（drv_reads / unfillable）、光栅事实的 uv 直通与仿射（raster_facts）、层入口 / 整数输出入口 / 几何捕获（vs_layer_entry / fs_uint / capture）、输出类型变体（fs_typed / ft_masks / ft_msl）、
-# 采样器偏置 / 归约（fs_lb / fs_rd，fs_rd_native = 目标机原生归约时不生成 s2a_rs 分支：期望由 fs_rd 金样去掉「(s2a_red[N].m.x != 0.0 ? (…) : (边界色)) → 边界色」推出，12-09）、巨型阶梯压平（giant_fix），外加 libdsx 的 GLSL / MSL 与命令行 spirv-cross 逐字同。
+# 采样器偏置 / 归约（fs_lb / fs_rd，fs_se = 采样模拟并进主入口、由函数常量 S2A_SE 开关：期望由同例 fs_rd 金样按规格推出——去版本行、头部换成 S2A_SE 声明行 + 起止标记夹住的 RedHelp + s2a_bsg、采样点 s2a_bs( → s2a_bsg(S2A_SE_ON, 、归约判 (s2a_red[N].m.x → (S2A_SE_ON && s2a_red[N].m.x，推导脚本不跑被测实现，12-10）、巨型阶梯压平（giant_fix），外加 libdsx 的 GLSL / MSL 与命令行 spirv-cross 逐字同。
 # 金样来历（11-01，dsh 收敛到 C#，Python 改写器删除；原则：不维护第二份实现、不对拍）：用删除前的离线链（9bc1631cb 的 dmsh_build.py 按 AST 抽函数 + dmsh_fetch / dmsh_vin / dmsh_geometry /
 #   dmsh_flat / dmsh_red）对本文件旧版的手写片段、glslangValidator 现编的 SPIR-V（以字节存进金样，不再现编）、随机句柄名 / 控制段（固定种子 20261024）一次性算出；
 #   glsl_nxgal / msl_nxgal 的期望 = 当时命令行 spirv-cross 的输出。金样里没有游戏数据：旧版从动森考卷抽 MSL 的用例已删，真实着色器由 t_dsh.sh ①③ 对考卷全量逐字比覆盖。

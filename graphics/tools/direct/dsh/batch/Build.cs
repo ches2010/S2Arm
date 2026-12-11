@@ -1,6 +1,6 @@
 // 整份直连出库（11-01 出包线，出库链整条挪进 C#，原 translator/dmsh_build.py + dmsh_par.py + dmsh_store.py + dmsh_mtlcache.py + c1_guard.py / cb_extent.py + lib_pack.py / lib_swap.py / ps_inputs.py）：
 //   一个进程内并发做完：键表 → 翻译（S2A.Dsh，与设备首遇现编同一份代码；按内容缓存）→ 逐键收尾（反射、几何 / 曲面逐键库、影子输入 / 输出类型 / 可读瓦片变体）
-//   → 编批库（Unity）+ 影子输入库 + 采样模拟变体（se_want）→ c1 / cb 两张表（C1Cb）→ 发布核验与库容器（LibPack）、ps_inputs / keys.tsv / _b_build.json / 印章。
+//   → 编批库（Unity，主入口带采样模拟开关 S2A_SE）+ 影子输入库 → c1 / cb 两张表（C1Cb）→ 发布核验与库容器（LibPack）、ps_inputs / keys.tsv / _b_build.json / 印章。
 //   原先 Python 主进程（GIL）派活收结果只能用满一核，metal 平均只吃上约 4 路；这里调度、哈希、缓存核对全在线程池里，Metal 编译由并发闸（J）限路数，不断粮。
 // 用法：dsh_batch build --pkg <包目录> --profile <配置档目录> --game <程序号> --chain <链号> --inputs <配置档输入摘要> --out <Mac 输出根>
 //         [--iosout <iOS 输出根>] [--publish mac|ios] [--no-mac] [--no-ios] --cas <缓存根> --dsx <libdsx> --spvc <libspvc_cli> [-j N]
@@ -260,7 +260,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
             Say($"unity batches: {N("unity batches")} batches of {N("unity keys")} keys compiled as one unit each; {N("unity reused batches")} batches ({N("unity reused keys")} keys) and {N("vin reused batches")} shadow-input batches ({N("vin reused keys")} keys) taken whole from earlier builds (their members' code unchanged); {N("unity fallback batches")} batches ({N("unity fallback keys")} keys) built key by key, "
               + $"{failed.Count} keys still failing; {N("unity same MSL keys")} keys with the MSL of another key took its library; {N("unity main0_u shared")} main0_u entry points compiled on main0's body (dmsh_ushare.py)");
         }
-        SeFinish(); Phase("采样模拟变体");
+        SeCount(); Phase("采样模拟开关计数");
         VpFinish(); Phase("顶点补齐变体");
         PullFinish(); Phase("拉取库");
         // 待编源码（Defer / VinSrc，spill.dat）只在编批库里读，到这里已没人用：就地放掉，不叠在后面「两张表收尾 / 发布打包」的盘峰值上（v0.2.4 出包空间：怪猎崛起 827 MB）
@@ -898,7 +898,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         Phase("客体输入");
     }
 
-    // ---------------- 编 Metal 的几段（编批库、_se、_vp）按此刻空闲内存定路数 ----------------
+    // ---------------- 编 Metal 的几段（编批库、_vp、拉取库）按此刻空闲内存定路数 ----------------
     //   -j 是出包开头按「dsh 主进程 1.7 GB + 1 个 metal 峰值 + (J − 1) × metal p90」从当时的空闲内存反推的（tools/cores.sh S2A_DIRECT_J），
     //   玩家机开着别的程序时常常只剩 1 路，且整次出库都按它。到这几段开头，主进程已经在跑、它的内存已算在「已用」里：
     //   按此刻空闲内存重算同一公式（不再扣主进程），上限本单核数 S2A_JOBS，下限 -j。读不到空闲内存（Windows 等）照旧 -j。
@@ -950,44 +950,22 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         return 0;
     }
 
-    // ---------------- 采样模拟变体（缺口族 31，种类 51） ----------------
-    //   0.6.0 出包着色器全覆盖（11-17）：原先只预编跑局见过的键（se_want.tsv），没见过的要到设备首遇才现编（编好前这对绘制照旧用 main0、采样走样）。
-    //   现在库里每个键都试：FsRd 改不动的（没有要模拟的采样）不出库；se_want.tsv 只用来报覆盖（见过的里有几个出了）
-    //   编法（11-20 出包提速）：先逐键改写（FsRd，只吃 CPU），再按「全局声明相同」切批、每批源码封顶 DMSH_UNITY_BATCH_MB（缺省 0.5 MB，同编批库）合编一份库，
-    //   同批各键的 <键>_se.metallib 指向同一份字节（Side.Alias，容器里只存一次、设备上一段建一个库）；函数改名 s<键>_main0 / s<键>_main0_fold（折行标记核，Unity.Src），
-    //   宿主 se_packed 先找 main0（旧包的逐键库）再找 s<键>_main0。原先逐键各编一次 Metal：#1770 旷野之息 1 万多键冷编 2–7 分钟，
-    //   同类源码合编每键约 60 ms·路、逐键约 156 ms·路（#1723 实测编批库 / _se 两段之比）。一批编不过退回逐键（VarLib），一键不连累一批
-    static void SeFinish()
+    // ---------------- 采样模拟（缺口族 31）：12-10 起由函数常量 S2A_SE 并进主入口（DshCompiler.FsSe，翻译收尾时改写），出包不再另编 _se 变体库 ----------------
+    //   原先这里对每个键另出 <键>_se 合编一遍（0.6.0 全覆盖，11-17）：手机冷出 14679 支、编译器累计 7653 秒·路，段 7 的 41%，编的是同一批片元主体的第二遍。
+    //   现在宿主给 main0 特化 S2A_SE = true 即得同一个变体（nvn_mtl.m se_packed），支数不变；这里只数主库里带开关的键报覆盖（se_want.tsv 里见过的有几个带）
+    static void SeCount()
     {
         var f = Table("se_want.tsv");
         var want = File.Exists(f) ? File.ReadLines(f).Select(l => l.Trim()).Where(l => l.Length > 0 && !l.StartsWith('#')).ToHashSet(StringComparer.Ordinal) : new HashSet<string>(StringComparer.Ordinal);
         Count("se wanted", want.Count);
         var all = Keys.Where(k => MAC.Has(k + "_b.metal")).ToList();
-        Count("se tried", all.Count);
-        // 进度：这一段在「编批库」计数满了之后才跑，没计数器时界面停在 100% 像卡住（0.6.0 实测 1 万多键单核十几分钟）。
-        //   两个计数、总数都是真实键数（界面显示「已完成 / 总数」与「个 / 分钟」，不能虚报格数）：「…改写」改写完一键计一格（12-06 #2647：热缓存时改写要几分钟，原先不计、停在 1/N）；
-        //   「采样模拟变体」编完（成或败）或不用编才计
-        int lanes = LiveLanes("采样模拟变体"); using var wide = Metal.Widen(lanes, "采样模拟变体");
-        using var tr = new Ticker("直连库·采样模拟变体改写", all.Count, 0, false);   // 只吃 CPU 的逐键改写，不写活动记录（路数是编译的）
-        using var tk = new Ticker("直连库·采样模拟变体", all.Count);
-        var vs = new VarTexts();   // 改写好的变体源码落盘（Spill），不常驻：D-3AYB 9.9 万键款全放内存要 50 多 GB
-        Parallel.ForEach(InOrder(all), new ParallelOptions { MaxDegreeOfParallelism = Pool(lanes) }, k =>
+        Parallel.ForEach(all, new ParallelOptions { MaxDegreeOfParallelism = Pool(NJ) }, k =>   // 只读文本找一行，不编 Metal：线程同其余逐键只读步
         {
-            bool done = true;
-            try
-            {
-                string s0 = MAC.Text(k + "_b.metal"), v;
-                try { v = DshCompiler.FsRd(s0, Metal.RedNative); }
-                catch (Exception e) { Count("se failed"); Say($"[RED] {k}: no sampler-emulation variant (S2A.Dsh FsRd: {e.GetType().Name}: {e.Message.Split('\n')[0]}): the device compiles it at first use"); return; }
-                if (v == s0) { Count("se nothing to emulate"); return; }
-                vs.Set(k, v); done = false;
-            }
-            finally { tr.Step(); if (done) tk.Step(); }
+            if (!MAC.Text(k + "_b.metal").Contains(DshCompiler.SE_MARK, StringComparison.Ordinal)) return;
+            Count("se in main0"); if (want.Contains(k)) Count("se wanted in main0");
         });
-        VarBatches("_se", "se", all, vs, lanes, tk, k => SeOk(k, want),
-            (k, e2) => { Count("se failed"); Say($"[RED] {k}: the sampler-emulation variant does not compile ({Trunc(e2, 120)}): the device compiles it at first use"); });
     }
-    // 变体按批合编（_se / _vp 共用，11-20 出包提速）：按全局声明相同切批、每批源码封顶 DMSH_UNITY_BATCH_MB（缺省 0.5 MB，同编批库），
+    // 变体按批合编（_vp；12-10 前 _se 也走这里，11-20 出包提速）：按全局声明相同切批、每批源码封顶 DMSH_UNITY_BATCH_MB（缺省 0.5 MB，同编批库），
     //   源码出自 Unity.VarSrc（函数前缀 s<着色器键>_），同批各键 <键><sfx>.metallib 指向同一份字节；一批编不过退回逐键（VarLib，入口不改名），单键批照旧逐键。
     //   计数「<tag> batches / <tag> batched keys / <tag> batch fallback keys」；每批编完（成或败）按键数计进度
     static void VarBatches(string sfx, string tag, List<string> order, VarTexts vs, int lanes, Ticker tk, Action<string> ok, Action<string, string> fail)
@@ -1027,7 +1005,6 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
             return true;
         }
     }
-    static void SeOk(string k, HashSet<string> want) { Count("se built"); if (want.Contains(k)) Count("se wanted built"); }
 
     // ---------------- 顶点补齐变体（0.6.0 出包着色器全覆盖，种类 54） ----------------
     //   片元读、顶点不写的 user(locn)：原先出包只按配对表（跑局见过的顶点 × 片元对，vs_pad）补进顶点主翻译，游戏按阶段拼程序，没见过的对到设备首遇才缺，
@@ -1081,7 +1058,7 @@ static partial class Build   // 影响翻译产物的那段（包记录切片、
         Say($"ast mem order kept: {N("astmem kept")} in {N("astmem keys")} keys (counted {N("astmem counted")} keys, uncounted {N("astmem uncounted")})");
         Say($"variant cache{(BfOn ? "" : " (readable-tile _bf off, DMSH_BF unset)")}: generated {N("bf generated")}");
         Say($"typed-output variants (ft_finish, fout_want.tsv {FoutWant.Values.Sum(s => s.Count)} requests): {N("ft entries")} entry points in {N("ft libs")} libraries, {N("ft covered")} covered by main0_u or nothing integer after the colour filter, {N("ft failed")} libraries failed");
-        Say($"sampler-emulation variants (<key>_se, every key tried {N("se tried")}): built {N("se built")} ({N("se batched keys")} of them in {N("se batches")} batches, {N("se batch fallback keys")} built key by key after their batch failed; of se_want.tsv's {N("se wanted")} keys {N("se wanted built")}), nothing to emulate {N("se nothing to emulate")}, failed {N("se failed")}");
+        Say($"sampler emulation (in main0 behind function constant S2A_SE, S2A.Dsh FsSe; no separate _se libraries): {N("se in main0")} keys carry it; of se_want.tsv's {N("se wanted")} keys {N("se wanted in main0")}");
         Say($"padded vertex variants (<key>_vp, union of every pixel shader's user(locn) inputs): {N("vp vertex shaders")} vertex shaders, built {N("vp built")} ({N("vp padded outputs")} outputs added; {N("vp batched keys")} of them in {N("vp batches")} batches, {N("vp batch fallback keys")} built key by key after their batch failed), nothing to pad {N("vp nothing to pad")}, failed {N("vp failed")}");
         Say($"pulling libraries (<key>_bp, S2A.Dsh DshPull): {N("pull generated")} generated ({N("pull inputs")} inputs pulled), {N("pull failed")} failed to compile, {N("pull not generated")} not generated");
         Say($"shadow-input libraries (<key>_bv, S2A.Dsh DshVin): {N("vin generated")} generated ({N("vin batches")} batches), {N("vin failed")} failed to compile, {N("vin not generated")} not generated; {N("vin inputs")} integer inputs shadowed, {N("vin float only")} of them with no other-sign shadow (attribute indices ran out)");

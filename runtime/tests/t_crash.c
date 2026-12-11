@@ -284,6 +284,31 @@ int main(void) {
       eq("⑫ x16 行：模块+偏移 + 导入槽名 nnTestImport", 1, l16 && e16 && memmem(l16, (size_t)(e16 - l16), "导入槽 nnTestImport", strlen("导入槽 nnTestImport")) != NULL);
       eq("⑫ x17 处 12 条指令（首条 [ ]）", 1, strstr(out, "跳到空地址：x17 处 subsdk0+0x2000 起 12 条指令：[d503201f] d503201f d503201f d503201f d503201f d503201f d503201f d503201f d503201f d503201f d503201f d503201f\n") != NULL);
       eq("⑫ 落在模块的寄存器里有 x9 = subsdk0+0x3000", 1, strstr(out, " x9=subsdk0+0x3000") != NULL); }
+    // ⑬ 崩溃时寄存器指向的原始内存（s2a_reg_raw）：期望按手搭的寄存器直接定——
+    //   x1 指向堆上一块（不对齐 +3）→ 打一行，起点按 8 对齐、8 个字照写入值；x2 = 同一块对齐起点 → 「同 x1」；x5 指向不可读页 → 不打；
+    //   x0 = 0x10（小于 0x10000）→ 不打；x7 落在假模块里 → 不打；sp 指向另一块 → 打 sp 行
+    { void s2a_reg_raw(const uint64_t x[29], uint64_t sp);
+      static uint64_t blk[8] __attribute__((aligned(8))) = {0x1111111111111111ull, 0x2222, 0x3333, 0x4444, 0x5555, 0x6666, 0x7777, 0x8888};
+      static uint64_t stk[8] __attribute__((aligned(8))) = {0xaaaa, 0xbbbb, 0xcccc, 0xdddd, 0xeeee, 0xffff, 0x1234, 0x5678};
+      static uint8_t fake_mod[64];
+      uint8_t *np = mmap(NULL, 0x4000, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+      uint64_t x[29] = {0}; x[0] = 0x10; x[1] = (uint64_t)&blk[0] + 3; x[2] = (uint64_t)&blk[0]; x[5] = (uint64_t)np + 0x20; x[7] = (uint64_t)&fake_mod[8];
+      memset(&g_mod[0], 0, sizeof g_mod[0]); memcpy(g_mod[0].name, "main", 5); g_mod[0].base = fake_mod; g_mod[0].size = sizeof fake_mod; g_nmod = 1;
+      char path[] = "/tmp/t_crash_XXXXXX"; int fd = mkstemp(path), was = g_s2a_logfd; g_s2a_logfd = fd;
+      s2a_reg_raw(x, (uint64_t)&stk[0]);
+      g_s2a_logfd = was; g_nmod = 0; munmap(np, 0x4000);
+      char out[4096]; lseek(fd, 0, SEEK_SET); ssize_t k = read(fd, out, sizeof out - 1); out[k > 0 ? k : 0] = 0; close(fd); unlink(path);
+      char want[400];
+      snprintf(want, sizeof want, "x1 %#llx 起 %#llx：1111111111111111 0000000000002222 0000000000003333 0000000000004444 0000000000005555 0000000000006666 0000000000007777 0000000000008888",
+               (unsigned long long)x[1], (unsigned long long)x[2]);
+      eq("⑬ x1 不对齐：按 8 对齐起点打 8 个字", 1, strstr(out, want) != NULL);
+      snprintf(want, sizeof want, "x2 %#llx 同 x1 起点", (unsigned long long)x[2]);
+      eq("⑬ x2 同一起点：只写「同 x1」", 1, strstr(out, want) != NULL);
+      snprintf(want, sizeof want, "sp %#llx 起 %#llx：000000000000aaaa 000000000000bbbb", (unsigned long long)(uint64_t)&stk[0], (unsigned long long)(uint64_t)&stk[0]);
+      eq("⑬ sp 指向的那块也打", 1, strstr(out, want) != NULL);
+      eq("⑬ 不可读页 x5、小地址 x0、模块里 x7 不打", 0, strstr(out, "x5 ") != NULL || strstr(out, "x0 ") != NULL || strstr(out, "x7 ") != NULL);
+      int lines = 0; for (char *p = out; (p = strstr(p, "崩溃时寄存器内存：")); p++) lines++;
+      eq("⑬ 共 3 行（x1、x2 同、sp）", 3, lines); }
     if (bad) { printf("✗ t_crash：%d/%d 项不符\n", bad, n); return 1; }
     printf("✓ t_crash：%d 项崩溃现场全符（回溯好链、坏指针不二次缺页、未映射起点、两段式第一段先落盘、两线程同时崩两份现场都在、调用点反查导入名、崩溃行带最近绑定管线）\n", n);
     return 0;

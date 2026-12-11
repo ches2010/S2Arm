@@ -28,6 +28,13 @@
 #include <unistd.h>
 
 static int bad, n;
+static uint64_t t_rr_mod_addr;   // ㉘：假装这个地址在游戏模块里
+static int t_rr_in_mod(uint64_t a) { return a == t_rr_mod_addr; }
+#if defined(__aarch64__)   // 下面两个只给 ㉘㉙ 用，那两组用例只在 aarch64 编（x1 / x2 寄存器与 ucontext 布局）：别的架构不定义，免 -Werror 未用定义
+static uint64_t g_wild_blk[8] __attribute__((aligned(64))) = {0x5eed000000000001ull, 0x5eed000000000002ull, 0x5eed000000000003ull, 0x5eed000000000004ull,
+                                                          0x5eed000000000005ull, 0x5eed000000000006ull, 0x5eed000000000007ull, 0x5eed000000000008ull};   // ㉙
+static int t_rr_any_pc(uint64_t a) { (void)a; return 1; }   // ㉘㉙：把现场 pc 当成游戏代码
+#endif
 static void eq(const char *what, long long want, long long got) {
     n++;
     if (want != got) { printf("✗ %s：期望 %lld → 真结果 %lld\n", what, want, got); bad++; }
@@ -219,7 +226,7 @@ static int install_masked(int sig, void (*fn)(int, siginfo_t *, void *), int fla
 enum { TRIG_ABORT, TRIG_NULL, TRIG_RAISE, TRIG_KILL };
 enum { MODE_DEFAULT, MODE_CHAIN, MODE_SELF, MODE_CONVERT, MODE_SKIP, MODE_DFL,
        MODE_PLAIN, MODE_MASK_FIX, MODE_MASK_BLK, MODE_MASK_NOD,
-       MODE_NOFD, MODE_FRAME_CHAIN };
+       MODE_NOFD, MODE_FRAME_CHAIN, MODE_WILD };
 
 static void segv_write(void) { volatile int *p = (volatile int *)0; *p = 1; }
 static void segv_write_alt(void) { volatile int *p = (volatile int *)0x40; *p = 1; }
@@ -243,6 +250,28 @@ static pid_t child_crash(int sig, int trigger, int mode, int fd) {
         s2a_android_fatal_remember(sig, fatal_chain_handler);
         if (install_handler(sig, fatal_chain_handler)) _exit(92);
         segv_write();
+        _exit(93);
+    }
+    if (mode == MODE_WILD) {   // ㉙ 故意野指针：x1 指已知内容的一块、x2 指 PROT_NONE 页并从它读，真信号走 s2a_android_fatal 全链路
+#if defined(__aarch64__)
+        uint8_t *bad_page = mmap(NULL, 0x4000, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (bad_page == MAP_FAILED) _exit(97);
+#if defined(__APPLE__)   // 苹果没有 /proc/self/maps：手搭一份快照（真机 / Linux 读真映射表）
+        s2a_maps_len = (size_t)snprintf(s2a_maps_buf, sizeof s2a_maps_buf, "%llx-%llx rw-p 00000000 00:00 0 [anon:wild]\n%llx-%llx ---p 00000000 00:00 0 [anon:bad]\n",
+                                        (unsigned long long)(uintptr_t)g_wild_blk, (unsigned long long)(uintptr_t)g_wild_blk + sizeof g_wild_blk,
+                                        (unsigned long long)(uintptr_t)bad_page, (unsigned long long)(uintptr_t)bad_page + 0x4000);
+        s2a_maps_frozen = 1;
+#endif
+        // 读 PROT_NONE 页：Linux / 安卓是 SIGSEGV，苹果是 SIGBUS——两个都装
+        s2a_fatal_guest_pc = t_rr_any_pc;
+        s2a_android_fatal_remember(SIGSEGV, fatal_handler); s2a_android_fatal_remember(SIGBUS, fatal_handler);
+        if (install_handler(SIGSEGV, fatal_handler) || install_handler(SIGBUS, fatal_handler)) _exit(92);
+        register uint64_t r1 __asm__("x1") = (uint64_t)(uintptr_t)g_wild_blk + 3;
+        register uint64_t r2 __asm__("x2") = (uint64_t)(uintptr_t)bad_page + 0x822;
+        register uint64_t r3 __asm__("x3");
+        __asm__ volatile("ldp %0, xzr, [%1]" : "=r"(r3) : "r"(r2), "r"(r1) : "memory");
+        (void)r3;
+#endif
         _exit(93);
     }
     if (mode == MODE_CHAIN && install_handler(sig, previous_handler)) _exit(90);
@@ -305,7 +334,8 @@ static pid_t child_crash(int sig, int trigger, int mode, int fd) {
 
 // 跑一个子进程，读回日志。返回 wait status。
 static int run_case(int sig, int trigger, int mode, char *out, size_t cap) {
-    char path[] = "/tmp/t_crash_android_fatal_XXXXXX";
+    char path[256]; const char *td = getenv("TMPDIR");   // 真机（adb shell）没有 /tmp：跟 TMPDIR
+    snprintf(path, sizeof path, "%s/t_crash_android_fatal_XXXXXX", td && *td ? td : "/tmp");
     int fd = mkstemp(path);
     if (fd < 0) { out[0] = 0; return -1; }
     pid_t c = child_crash(sig, trigger, mode, fd);
@@ -580,6 +610,27 @@ int main(void) {
     eq("⑲ 无帧", 0, count_frames(out));
     check_signal(SIGSEGV, ws, "⑲ maps 读不到仍按 SIGSEGV 终止");
     // ⑳ 端到端帧链：真实 SIGSEGV 现场 x29 换指 5 层伪链 → 帧随 fatal 行打出、按原信号死
+#if defined(__aarch64__)
+    {   // ㉙ 故意野指针端到端：真信号、真映射表（苹果手搭）、真内核读
+        static char wout[65536];
+        int wws = run_case(SIGSEGV, TRIG_NULL, MODE_WILD, wout, sizeof wout);
+#if defined(__APPLE__)
+        const int wsig = SIGBUS; const char *wline = "[s2a] Android fatal signal 10";
+#else
+        const int wsig = SIGSEGV; const char *wline = "[s2a] Android fatal signal 11";
+#endif
+        eq("㉙ 野指针子进程按原信号终止（安卓 / Linux SIGSEGV、苹果 SIGBUS）", 1, WIFSIGNALED(wws) && WTERMSIG(wws) == wsig);
+        char want[400];
+        snprintf(want, sizeof want, "[s2a] 崩溃时寄存器内存：x1 %#llx 起 %#llx：5eed000000000001 5eed000000000002 5eed000000000003 5eed000000000004 5eed000000000005 5eed000000000006 5eed000000000007 5eed000000000008\n",
+                 (unsigned long long)(uintptr_t)g_wild_blk + 3, (unsigned long long)(uintptr_t)g_wild_blk);
+        eq("㉙ 崩溃日志里有 x1 那块的 8 个字", 1, strstr(wout, want) != NULL);
+        eq("㉙ 野指针 x2（PROT_NONE 页）不读", 0, strstr(wout, "崩溃时寄存器内存：x2 ") != NULL);
+        eq("㉙ 寄存器内存一段排在致命行之后", 1, strstr(wout, wline) && strstr(wout, wline) < strstr(wout, "崩溃时寄存器内存："));
+        if (!strstr(wout, want)) printf("  ㉙ 日志原文：%.3000s\n", wout);
+        else { const char *l = strstr(wout, "[s2a] 崩溃时寄存器内存："); const char *e = l ? strchr(l, '\n') : NULL;
+               if (l && e) printf("  ㉙ 实打（共 %d 行）：%.*s\n", count_str(wout, "崩溃时寄存器内存："), (int)(e - l), l); }
+    }
+#endif
     ws = run_case(SIGSEGV, TRIG_NULL, MODE_FRAME_CHAIN, out, sizeof out);
     eq("⑳ 端到端 5 层", 5, count_frames(out));
     eq("⑳ 端到端第 0 层模块偏移", 1, strstr(out, " f0=0000007000000000/libgame.so+0000000000001000") != NULL);
@@ -672,6 +723,80 @@ int main(void) {
         eq("㉗ 现场行故障地址未映射（流式补查）", 1, strstr(sc, "[s2a] fatal seg addr: 未映射（流式补查）\n") != NULL);
         unlink(mp);
         s2a_maps_path = "/proc/self/maps"; s2a_maps_trunc = 0; s2a_maps_len = 0;
+    }
+    // ㉘ 崩溃时寄存器指向的原始内存（reg_raw.inc，三端共用）：先查映射表、再经内核读，期望按手搭的映射表与寄存器直接定——
+    //   x1 → 映射表标可读、真可读的一块（不对齐 +5）：打一行，8 个字照写入值；x2 → 真可读、映射表标 ---：不读（映射表先拦）；
+    //   x3 → 映射表标可读、实际 PROT_NONE 的页：内核读失败、跳过、进程不崩；x4 → 不在映射表（未映射）：跳过；
+    //   x6 → 可读段末尾不足 0x40 字节：跳过；x8 → 模块判定为真：跳过；x9 = 0x20：跳过；sp → 同 x1 起点：写「同 x1」
+    {
+        static uint64_t blk[8] __attribute__((aligned(64))) = {0x0101, 0x0202, 0x0303, 0x0404, 0x0505, 0x0606, 0x0707, 0xdeadbeefcafef00dull};
+        static uint64_t hid[8] __attribute__((aligned(64))) = {1, 2, 3, 4, 5, 6, 7, 8};
+        static uint64_t mod[8] __attribute__((aligned(64)));
+        uint8_t *np = mmap(NULL, 0x4000, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        uint64_t A = (uint64_t)(uintptr_t)blk, H = (uint64_t)(uintptr_t)hid, P = (uint64_t)(uintptr_t)np, M = (uint64_t)(uintptr_t)mod;
+        int ml = 0;
+        ml += snprintf(s2a_maps_buf + ml, sizeof s2a_maps_buf - ml, "%llx-%llx rw-p 00000000 00:00 0 [anon:blk]\n", (unsigned long long)A, (unsigned long long)(A + 0x40));
+        ml += snprintf(s2a_maps_buf + ml, sizeof s2a_maps_buf - ml, "%llx-%llx ---p 00000000 00:00 0 [anon:hid]\n", (unsigned long long)H, (unsigned long long)(H + 0x40));
+        ml += snprintf(s2a_maps_buf + ml, sizeof s2a_maps_buf - ml, "%llx-%llx r--p 00000000 00:00 0 [anon:liar]\n", (unsigned long long)P, (unsigned long long)(P + 0x4000));
+        ml += snprintf(s2a_maps_buf + ml, sizeof s2a_maps_buf - ml, "%llx-%llx rw-p 00000000 00:00 0 [anon:mod]\n", (unsigned long long)M, (unsigned long long)(M + 0x40));
+        s2a_maps_len = (size_t)ml; s2a_maps_trunc = 0; s2a_maps_frozen = 1;
+        uint64_t x[29] = {0};
+        x[1] = A + 5; x[2] = H; x[3] = P + 0x100; x[4] = 0x10000000ull; x[6] = A + 0x20; x[8] = M; x[9] = 0x20;
+        s2a_fatal_in_module = t_rr_in_mod; t_rr_mod_addr = M;
+        static char rr[S2A_REG_RAW_CAP];
+        size_t rn = s2a_reg_raw_fmt(rr, sizeof rr - 1, x, A + 7, s2a_fatal_in_module, s2a_rr_maps_ok, s2a_rr_kread); rr[rn] = 0;
+        char want[400];
+        snprintf(want, sizeof want, "[s2a] 崩溃时寄存器内存：x1 %#llx 起 %#llx：0000000000000101 0000000000000202 0000000000000303 0000000000000404 0000000000000505 0000000000000606 0000000000000707 deadbeefcafef00d\n",
+                 (unsigned long long)(A + 5), (unsigned long long)A);
+        eq("㉘ x1 映射表可读：按 8 对齐起点打 8 个字", 1, strstr(rr, want) != NULL);
+        eq("㉘ x2 真可读但映射表标 ---：先查映射表、不读", 0, strstr(rr, "x2 ") != NULL);
+        eq("㉘ x3 映射表谎报可读的 PROT_NONE 页：内核读失败跳过、不崩", 0, strstr(rr, "x3 ") != NULL);
+        eq("㉘ x4 未映射地址：跳过", 0, strstr(rr, "x4 ") != NULL);
+        eq("㉘ x6 段尾不足 0x40：跳过", 0, strstr(rr, "x6 ") != NULL);
+        eq("㉘ x8 模块地址、x9 小地址：跳过", 0, strstr(rr, "x8 ") != NULL || strstr(rr, "x9 ") != NULL);
+        snprintf(want, sizeof want, "[s2a] 崩溃时寄存器内存：sp %#llx 同 x1 起点\n", (unsigned long long)(A + 7));
+        eq("㉘ sp 同一起点：只写「同 x1」", 1, strstr(rr, want) != NULL);
+        int lines = 0; for (const char *q = rr; (q = strchr(q, '\n')); q++) lines++;
+        eq("㉘ 共 2 行", 2, lines);
+        // 没有映射表（快照拿不到）：一律不读
+        s2a_maps_len = 0; rn = s2a_reg_raw_fmt(rr, sizeof rr - 1, x, A + 7, s2a_fatal_in_module, s2a_rr_maps_ok, s2a_rr_kread);
+        eq("㉘ 没有映射表：0 行", 0, (long long)rn);
+        // 体积上限：30 个寄存器全指向不同的可读块也不超过 S2A_REG_RAW_CAP
+        {
+            static uint64_t many[30][8] __attribute__((aligned(64)));
+            ml = snprintf(s2a_maps_buf, sizeof s2a_maps_buf, "%llx-%llx rw-p 00000000 00:00 0 [anon:many]\n",
+                          (unsigned long long)(uintptr_t)many, (unsigned long long)((uintptr_t)many + sizeof many));
+            s2a_maps_len = (size_t)ml;
+            uint64_t y[29]; for (int i = 0; i < 29; i++) { many[i][0] = ~0ull; y[i] = (uint64_t)(uintptr_t)many[i]; }
+            many[29][0] = ~0ull;
+            rn = s2a_reg_raw_fmt(rr, sizeof rr, y, (uint64_t)(uintptr_t)many[29], NULL, s2a_rr_maps_ok, s2a_rr_kread);
+            lines = 0; for (size_t i = 0; i < rn; i++) lines += rr[i] == '\n';
+            eq("㉘ 30 块全打：30 行", 30, lines);
+            eq("㉘ 30 行总长在上限内（不截断）", 1, rn < sizeof rr - 1);
+            printf("  ㉘ 30 行最坏体积 %zu 字节（上限 %d）\n", rn, S2A_REG_RAW_CAP);
+        }
+#if defined(__aarch64__)
+        // 经 ucontext 取寄存器（安卓 / 鸿蒙致命路径真用的入口）：x1 指向 blk
+        {
+            ml = snprintf(s2a_maps_buf, sizeof s2a_maps_buf, "%llx-%llx rw-p 00000000 00:00 0 [anon:blk]\n%llx-%llx ---p 00000000 00:00 0 [anon:hid]\n",
+                          (unsigned long long)A, (unsigned long long)(A + 0x40), (unsigned long long)H, (unsigned long long)(H + 0x40));
+            s2a_maps_len = (size_t)ml;
+            ucontext_t uc; memset(&uc, 0, sizeof uc);
+#if defined(__APPLE__)
+            static _STRUCT_MCONTEXT64 mc; memset(&mc, 0, sizeof mc); uc.uc_mcontext = &mc; mc.__ss.__x[1] = A; mc.__ss.__x[2] = H; mc.__ss.__sp = 0x20;
+#else
+            uc.uc_mcontext.regs[1] = A; uc.uc_mcontext.regs[2] = H; uc.uc_mcontext.sp = 0x20;
+#endif
+            rn = s2a_android_reg_raw(rr, sizeof rr - 1, &uc);
+            eq("㉘ 经 ucontext：pc 不在游戏模块（受管空引用等）→ 不打", 0, (long long)rn);
+            s2a_fatal_guest_pc = t_rr_any_pc;
+            rn = s2a_android_reg_raw(rr, sizeof rr - 1, &uc); rr[rn] = 0; s2a_fatal_guest_pc = NULL;
+            snprintf(want, sizeof want, "[s2a] 崩溃时寄存器内存：x1 %#llx 起 %#llx：0000000000000101", (unsigned long long)A, (unsigned long long)A);
+            eq("㉘ 经 ucontext：x1 那块打出", 1, strstr(rr, want) != NULL);
+            eq("㉘ 经 ucontext：x2 映射表标 --- 不读（致命路径入口也先查映射表）", 0, strstr(rr, "x2 ") != NULL);
+        }
+#endif
+        s2a_fatal_in_module = NULL; s2a_maps_frozen = 0; s2a_maps_len = 0; munmap(np, 0x4000);
     }
     if (bad) { printf("✗ t_crash_android_fatal：%d/%d 项不符\n", bad, n); return 1; }
     printf("✓ t_crash_android_fatal：%d 项全符（fatal 行写出；abort / 空指针写 / 异步 raise / kill 按原信号终止；原处理器链回；链回后本库处置仍在位；同址重复行压制；pc 改写 / SIG_DFL 返回 / 单参 / 掩码替身全覆盖；先装本库 handler 不自环；帧链已知深度 / 坏 x29 / 未映射页 / 16 上限 / maps 读不到降级；裂映像合并回库内偏移 / offset 断与 inode 异不合并全覆盖）\n", n);

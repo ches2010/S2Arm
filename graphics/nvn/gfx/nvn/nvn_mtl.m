@@ -9442,6 +9442,7 @@ static void shmap_load_once(void) {
     id<MTLComputePipelineState> geo_pso; uint8_t geo_pso_bad;   // geo_pso_bad：建几何计算管线失败过，之后这支的几何绘制直接跳过、不重建（11-01 异度3 Spare-host：编译器内部错误每笔重建 13337 次）
     NSMutableDictionary<NSNumber *, id> *fn_t;   // S2Arm: per-output typed entry points main0_t built when a pipeline's attachments need them (pso_fout_variant), by need mask; NSNull = could not build
     id vp_main; uint32_t vp_mask; uint8_t vp_st, vp_pk;   // S2Arm: the padded variant <key>_vp<mask> (vp_kick) and the user(locn) it adds; vp_st SE_* as se_st, all under g_vp_mu
+    id<MTLLibrary> se_lib; NSString *se_name; uint8_t se_fc;   // 12-10：main0 声明了采样模拟开关 S2A_SE（编号 105，S2A.Dsh FsSe）—— 变体 = 它的库里按 se_name 特化 S2A_SE = true（se_packed），不再另有 _se 库
     id se_main; uint8_t se_st, se_fold;   // se_fold: the variant can read folded linear textures (its library has s2a_se_fold; se_lib_fold). S2Arm #800: the reduction variant <key>_se's main0 (se_fn) and where it stands (SE_NONE / SE_BUSY / SE_READY / SE_FAIL, atomic: se_want, se_done)
     uint8_t nts, size_abi, size_exact, rs_never;   // rs_never: legacy_1x only because it reads kinds the host never scales (never_scaled_*): internal resolution may scale its 2D reads (rs_bind_check)
     int8_t exact; struct { uint8_t idx, img, reg; } ts[72];   // S2Arm widen: the scaled fetches (json tex_scales: render_scale index, image?, replay slot) and scale_exact (-1 = library without it); wd_tex_scales
@@ -9971,6 +9972,7 @@ static NSString *fnn(NvShader *o, NSString *entry) { return o->fnpfx.length && e
 //   0.7.0 的合编没把这两行提到全局），按名字认不出就不特化，片元按方程 0 / 系数 0 混合，画面成块全黑。编号是两端共用的契约，名字随合编写法变。
 //   返回 bit n = 输出 n 的 RGB 状态常量（编号 GAL_PBST_FC0 + 2n，uint）声明了；A 那个（+ 2n + 1）与它同一行生成、成对
 // 常量按编号认（不按名字：成批合编里没提到全局的常量名会带键命名空间前缀 n<键>::，按裸名找不到、设不上——0.7.0 黑块 #2253 的成因）
+enum { SE_FC = 105 };   // main0 的采样模拟开关（bool S2A_SE）的函数常量编号 = S2A.Dsh SE_MARK（sh_fn_constants、se_spec）
 static int fc_has_index(NSDictionary<NSString *, MTLFunctionConstant *> *fc, NSUInteger idx) { for (MTLFunctionConstant *c in fc.allValues) if (c.index == idx) return 1; return 0; }
 static uint8_t pb_st_avail(NSDictionary<NSString *, MTLFunctionConstant *> *fc) {
     uint8_t st = 0;
@@ -9983,6 +9985,7 @@ static int sh_fn_constants(NvShader *o, id<MTLLibrary> lib, NSString *main, NSSt
     uint8_t av = 0, st = pb_st_avail(fc); for (int i = 0; i < 8; i++) if (fc[[NSString stringWithFormat:@"s2a_pb%d_c", i]]) av |= (uint8_t)(1u << i);
     o->pb_av = av; o->pb_stav = st; o->pb_av_done = 1;   // fs_pb_avail reads these (the shader is not shared yet); pb_stav: outputs whose blend state is a function constant too (#1369)
     if (!fc.count) return 1;
+    if (fc_has_index(fc, SE_FC)) { o->se_fc = 1; o->se_lib = lib; o->se_name = main; }   // 片元 / 计算：采样模拟在 main0 里由常量开关（se_packed）
     if (stage == 1 && fc[@"S2A_AT"]) { o->has_atms = 1; o->at_lib = lib; o->at_main = main; o->at_u = o->fn_u ? main_u : nil; o->fout_fc = fc[@"S2A_FU"] != nil; o->nd_fc = fc_has_index(fc, 104); }   // gap families 34 / 37 (fs_atms_fn)
     NSError *fe = nil; id<MTLFunction> f = [lib newFunctionWithName:main constantValues:[MTLFunctionConstantValues new] error:&fe];
     if (f) o->fn = f; else { MLOG("【红】 shader %s: specializing its function constants failed: %s", pc.UTF8String, fe.localizedDescription.UTF8String); return 0; }
@@ -10420,7 +10423,7 @@ static int sh_hydrate_locked(NvShader *o) {   // 1 = 成员都在（不是骨架
     NvShader *t = shader_build(@(o->key), o->stage, 0, o->load_depth_zero);
     t_hydrate = 0; t_refl_only = ro;
     if (!t || !t->fn) { atomic_fetch_add(&g_hyd_fail, 1); MLOG("【红】 shader %s: reloading its library after the prewarm released it failed (its draws are skipped as a failed load)", o->key); return 0; }
-    o->fn = t->fn; o->fn_u = t->fn_u; o->tf_fn = t->tf_fn; o->geo_fn = t->geo_fn; o->plib = t->plib; o->at_lib = t->at_lib; o->skel = 0;
+    o->fn = t->fn; o->fn_u = t->fn_u; o->tf_fn = t->tf_fn; o->geo_fn = t->geo_fn; o->plib = t->plib; o->at_lib = t->at_lib; o->se_lib = t->se_lib; o->se_name = t->se_name; o->skel = 0;
     uint64_t d = bp_now() - t0, n = atomic_fetch_add(&g_hyd_n, 1) + 1; atomic_fetch_add(&g_hyd_ns, d);
     for (uint64_t m = atomic_load(&g_hyd_max_ns); d > m && !atomic_compare_exchange_weak(&g_hyd_max_ns, &m, d);) {}
     if (n <= 4 || !(n & (n - 1))) MLOG("shader libraries reloaded after the prewarm released them: %llu so far (this one %s %.2f ms; longest %.2f ms, %.1f ms in all)",
@@ -12878,7 +12881,19 @@ static id<MTLFunction> se_build(NvShader *sh, const uint8_t md[8], uint64_t code
 }
 // The variant the package precompiled (library container kind LP_K_SE, <key>_se.metallib, entry main0, or s<key>_main0 in a batched one; the package builds it for the keys whose pipelines a census run recorded
 //   with the SE_RD bit: pso_user.tsv C lines' fc, R lines' pso_key.fc): loaded at once, so its first draw already runs it. nil: not in the package (made on the device, se_build)
+// 12-10 起（S2A.Dsh FsSe）：main0 自带采样模拟、由函数常量 S2A_SE（SE_FC）开关 —— 变体就是 main0 特化 S2A_SE = true（同步特化编译，首遇耗时见归约变体那行的 ms）。
+//   没有这个常量的（此前出的包、本机兜底目录里旧翻译）照旧找包里的 _se 库
+static id<MTLFunction> se_spec(NvShader *sh) {
+    id<MTLLibrary> lib = sh->se_lib; NSString *nm = sh->se_name; if (!lib || !nm) return nil;
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new]; bool on = true; [cv setConstantValue:&on type:MTLDataTypeBool atIndex:SE_FC];
+    NSError *e = nil; id<MTLFunction> f = [lib newFunctionWithName:nm constantValues:cv error:&e];
+    NSUInteger al = fn_arg_len(f, sh);
+    if (!f || al != sh->arg_len) { MLOG("【红】 shader %s: specializing main0's sampler emulation (S2A_SE) %s", sh->key, f ? "gave another argument buffer than main0" : e.localizedDescription.UTF8String); return nil; }
+    sh->se_fold = se_lib_fold(lib);
+    return f;
+}
 static id<MTLFunction> se_packed(NvShader *sh) {
+    if (sh->se_fc) return se_spec(sh);
     char nm[32]; snprintf(nm, sizeof nm, "%.16s_se", sh->key);
     if (!lp_pack_get()) return nil;
     NSError *e = nil; id<MTLLibrary> lib = lib_from_pack(nm, &e); if (!lib) return nil;
@@ -14310,7 +14325,7 @@ static void warm_task_base(WarmTask *t) {
 //   归约 / 顶点补齐变体（se_main / vp_main）—— 本机现编在堆上、不占库切片，且有后台在编的状态机。返回 1 = 放了
 static int sh_release(NvShader *o) {
     if (o->s_rec || o->skel || !o->warm_lib || !o->pkg_lib || !o->fn) return 0;
-    o->fn = o->fn_u = o->tf_fn = o->geo_fn = nil; o->plib = nil; o->at_lib = nil;
+    o->fn = o->fn_u = o->tf_fn = o->geo_fn = nil; o->plib = nil; o->at_lib = nil; o->se_lib = nil;
     os_unfair_lock_lock(&g_atfn_lock); o->at_fns = nil; os_unfair_lock_unlock(&g_atfn_lock);
     os_unfair_lock_lock(&g_vin_lock); if (o->vfn_state == 1) { o->vfn = nil; o->vfn_state = 0; } os_unfair_lock_unlock(&g_vin_lock);
     os_unfair_lock_lock(&g_pull_lock); if (o->pfn_state == 1) { o->pfn = nil; o->pull_lib = nil; o->pfn_state = 0; } os_unfair_lock_unlock(&g_pull_lock);

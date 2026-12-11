@@ -178,6 +178,7 @@ hdr runtime/src/guest_main.h
 hdr runtime/src/imgpack.h
 hdr runtime/src/loader.h
 hdr runtime/src/native.h
+hdr runtime/src/reg_raw.inc
 hdr runtime/src/reloc_class.h
 hdr runtime/src/ro_find.h
 hdr runtime/src/selfsign_certs.inc

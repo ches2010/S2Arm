@@ -141,9 +141,6 @@ static partial class Metal
     // ---- 手机模式的进程级状态 ----
     /// <summary>手机出包模式（由 InitPhone 置位）：编译路数归 PhoneLanes 控制器管（整次出库一个），Mac 那套 LiveLanes / Widen 不另放宽</summary>
     internal static bool FixedLanes;
-    /// <summary>目标机原生 min / max 采样归约（Apple10 GPU 且系统 26 起）：采样模拟变体不生成足迹归约分支（DshCompiler.FsRd redNative）。
-    /// 只有手机出包知道目标机：DshApi.BuildMain 按宿主探针 s2a_onphone_reduce_native 置位，出库完复位；Mac 出包（装到哪台机不定）始终 false</summary>
-    internal static bool RedNative;
     /// <summary>手机：Widen 不另放宽（控制器已在按余量调）</summary>
     internal sealed class NoWiden : IDisposable { public void Dispose() { } }
 

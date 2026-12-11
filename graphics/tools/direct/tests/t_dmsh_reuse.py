@@ -139,12 +139,12 @@ rl = subprocess.run([*CMD, 'build', '--pkg', PKG, '--profile', P, '--game', TID,
                      '--lock', os.path.join(t, 'no_such.lock')], capture_output=True, text=True)
 check(rl.returncode != 0 and '[RED] --lock' in rl.stdout + rl.stderr, f'①′ --lock 指向不存在的文件：退出 {rl.returncode}（期望非 0）、报 [RED] --lock')
 rows = [l.rstrip('\n').split('\t') for l in open(progress)] if os.path.exists(progress) else []
-for stg, total in (('直连库·翻译与收尾', 3), ('直连库·编批库（MB）', None), ('直连库·采样模拟变体改写', 3), ('直连库·采样模拟变体', 3)):   # 采样模拟变体在编批库满了之后逐键编：要有自己的计数，界面才不停在 100%；改写与编完各一个计数，总数都 = 键数 3（界面显示「已完成 / 总数」，不许虚报）
+for stg, total in (('直连库·翻译与收尾', 3), ('直连库·编批库（MB）', None)):   # 12-10 起采样模拟并进 main0（FsSe），不再有「采样模拟变体」两段计数
     v = [(int(x[2]), int(x[3])) for x in rows if len(x) == 4 and x[1] == stg]
     check(bool(v) and v[0][0] == 0 and v[-1][0] == v[-1][1] and all(a <= b for (a, _), (b, _) in zip(v, v[1:])) and (total is None or v[-1][1] == total),
           f'① 进度 {stg} 从 0 到完成：{v}')
-check(re.search(r'every key tried 3\): built 0 \(0 of them in 0 batches, 0 built key by key after their batch failed; of se_want\.tsv\'s 2 keys 0\), nothing to emulate 3, failed 0', o) is not None and not [n for n in ls(mac) + ls(ios) if '_se.' in n],
-      '① _se 每个键都试：试 3 个、se_want.tsv 请求 2 个出了 0 个，三支计算核都没有采样 → nothing to emulate 3、不出 _se')
+check(re.search(r"sampler emulation \(in main0 behind function constant S2A_SE, S2A\.Dsh FsSe; no separate _se libraries\): 0 keys carry it; of se_want\.tsv's 2 keys 0", o) is not None and not [n for n in ls(mac) + ls(ios) if '_se.' in n],
+      '① 采样模拟并进 main0：三支计算核都没有采样 → 0 键带开关、se_want.tsv 请求 2 个里 0 个，不出 _se')
 before = snap(mac, ios); e0 = entries('cas_a')
 # ② 原地再出
 rc, o, _, _, _, _ = build('a', 'cas_a')
@@ -233,19 +233,16 @@ for tb in ('c1_full.tsv', 'cb_extent.tsv'):
     p = os.path.join(P, tb); head = open(p).readline().rstrip('\n') if os.path.exists(p) else None
     check(head is not None and head.startswith(f'# chain b-{chain} inputs '), f'⑪ {tb} 在、首行 {head!r}（期望以「# chain b-{chain} inputs 」开头）')
 
-# ⑬ 编 Metal 的几段（编批库 / _se / _vp）按此刻空闲内存重算编译路数（Build.cs LiveLanes）：-j 2，空闲 6000 MB / 本单 8 核 → 1 + (3000 − 1065) ÷ 420 = 5 路；
+# ⑬ 编 Metal 的几段（编批库 / _vp / 拉取库）按此刻空闲内存重算编译路数（Build.cs LiveLanes；12-10 前用 _se 段核，_se 并进 main0 后改核编批库，每例用自己的缓存仓、批都冷编）：-j 2，空闲 6000 MB / 本单 8 核 → 1 + (3000 − 1065) ÷ 420 = 5 路；
 #    空闲 1000 MB 算出来 1 + max(0, 500 − 1065) ÷ 420 = 1 路 → 收窄到 1 路（D-CMAE：可以比 -j 窄）；本单 3 核 → 封顶 3 路
 for avail, jobs, want in (('6000', '8', 5), ('1000', '8', 1), ('6000', '3', 3)):
     lp = os.path.join(t, f'lanes{avail}_{jobs}.progress.tsv')
-    rc, o, _, _, _, _ = build(f'lanes{avail}_{jobs}', 'cas_lanes', progress=lp, env_add={'S2A_MEM_AVAIL_MB': avail, 'S2A_JOBS': jobs})
+    rc, o, _, _, _, _ = build(f'lanes{avail}_{jobs}', f'cas_lanes{avail}_{jobs}', progress=lp, env_add={'S2A_MEM_AVAIL_MB': avail, 'S2A_JOBS': jobs})
     acts = [json.loads(l.split('\t', 1)[1]) for l in open(lp, encoding='utf-8') if l.startswith('#dsh_activity\t')] if os.path.exists(lp) else []
-    se = [(x['target'], x['pool']) for x in acts if x['stage'] == '直连库·采样模拟变体' and x['state'] == 'active']
-    check(se == [(want, want * 2)], f'⑬ 空闲 {avail} MB、本单 {jobs} 核：采样模拟变体的活动记录报放宽后的路数 目标 / 任务池 {se}（期望 [({want}, {want * 2})]）')
-    m = re.search(r'采样模拟变体：(\d+) 路编', o)
-    check(rc == 0 and m is not None and int(m.group(1)) == want, f'⑬ 空闲 {avail} MB、本单 {jobs} 核：采样模拟变体 {m.group(1) if m else "没打"} 路（期望 {want}），退出 {rc}')
-    u = re.search(r'编批库：(\d+) 路编', o)   # 只有第一次冷编有批要编；后两次批全拿缓存，这段不读内存、不打行
-    check((u is not None and int(u.group(1)) == want) if (avail, jobs) == ('6000', '8') else u is None,
-          f'⑬ 空闲 {avail} MB、本单 {jobs} 核：编批库 {u.group(1) + " 路" if u else "没打（批全拿缓存）"}（期望 {str(want) + " 路" if (avail, jobs) == ("6000", "8") else "没打"}）')
+    ub = [(x['target'], x['pool']) for x in acts if x['stage'] == '直连库·编批库（MB）' and x['state'] == 'active']
+    check(ub == [(want, want * 2)], f'⑬ 空闲 {avail} MB、本单 {jobs} 核：编批库的活动记录报放宽后的路数 目标 / 任务池 {ub}（期望 [({want}, {want * 2})]）')
+    u = re.search(r'编批库：(\d+) 路编', o)
+    check(rc == 0 and u is not None and int(u.group(1)) == want, f'⑬ 空闲 {avail} MB、本单 {jobs} 核：编批库 {u.group(1) if u else "没打"} 路（期望 {want}），退出 {rc}')
 
 # ⑭ 两张表逐支进缓存仓（11-22「更新这款」后台遍 903 秒）：同一份输入、同一个缓存仓连出两次，第一次全算、第二次全从缓存仓取（算了 0 支），
 #    两次的两张表（第二行起）逐字节相同；换一个空缓存仓又全算（反证：不是从别处带过来的）

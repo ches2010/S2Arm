@@ -145,7 +145,7 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
     nvn_gpu_open_desc od={0};od.host_device=device;od.app_label="replay-zero-mask";GPU(nvn_gpu_open(&od,&err));
     const int side_effect=which>=5,depth=which==6;
     nvn_gpu_caps caps;nvn_gpu_caps_get(&caps);
-    REQUIRE(!(caps.caps & NVN_GPU_CAP_NO_ATTACH_PASS)); // production capability, never overridden by this fixture
+    REQUIRE(caps.caps & NVN_GPU_CAP_NO_ATTACH_PASS); // production capability (dummy-attachment implementation), never overridden by this fixture
     if(side_effect)REQUIRE(caps.atomic_stages & (1u<<NVN_GPU_SH_FS));
     memset(&prog,0,sizeof prog);prog.color_out_mask=0xff;
     nvn_gpu_layout layout={0};
@@ -200,7 +200,7 @@ static void run_case(struct s2a_vk_device *device,const char *dir,int which) {
     if(which==2)REQUIRE((attached(1)&2) && passes[1].color[1].load==NVN_GPU_LOAD_CLEAR);
     if(which==3){REQUIRE(attached(0)==1);REQUIRE(attached(1)==2);REQUIRE(attached(2)==1);}
     if(which==4)REQUIRE(attached(0)==2);
-    if(which==5)REQUIRE(attached(0)==3); // no zero-attachment capability: preserve existing real draw
+    if(which==5)REQUIRE(attached(0)==0); // zero-attachment capability (backend dummy attachment): side-effect-only draw opens no real color attachment; fragments checked below
     if(which==6)REQUIRE(attached(0)==0 && passes[0].depth.view && passes[0].stencil.view);
     for(int i=0;i<2;i++)nvn_gpu_copy_tex_buf(active,images[i],0,0,NULL,readback,(uint64_t)i*BYTES,W*4,BYTES);
     GPU(nvn_gpu_cmd_commit(active,1,done,NULL,&err));GPU(nvn_gpu_fence_wait(1,S2A_TEST_FENCE_NS,&err));completed=1;

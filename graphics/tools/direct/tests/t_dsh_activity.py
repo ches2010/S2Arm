@@ -88,7 +88,7 @@ static class Program {
         Check(Last() is { } c && c.GetProperty("state").GetString() == "active" && File.ReadAllLines(path).All(x => x.StartsWith("#")),
             "cache-only phase has activity without invented MB denominator");
         Dispose(cached);
-        Check(__OWNED_SCOPES__, "all five production phases (translate, _bp pull, unity, _se, _vp) use disposable Ticker scopes");
+        Check(__OWNED_SCOPES__, "all four production phases (translate, _bp pull, unity, _vp) use disposable Ticker scopes; _se no longer has its own phase (sample emulation folded into main0)");
         Check(double.IsNaN(CpuProbe.Get()), "CPU reading where TotalProcessorTime is unsupported (iOS) yields NaN instead of throwing");
         Check(__CPU_GUARDED__, "every TotalProcessorTime read in Build.cs is inside try (phase line goes through CpuS)");
         Environment.SetEnvironmentVariable("S2A_PROGRESS", args[0]);
@@ -104,7 +104,7 @@ if not dotnet:
     sys.exit('需要预先安装 .NET 10 SDK（DOTNET）；本测试不下载工具。')
 with tempfile.TemporaryDirectory(prefix='dsh-activity-test-') as directory:
     root = Path(directory)
-    program = PROGRAM.replace('__TICKER__', ticker).replace('__ACTIVITY__', activity).replace('__CPU__', cpu_line).replace('__CPU_GUARDED__', str('double cpu = CpuS();' in source and all('try' in l for l in source.splitlines() if 'TotalProcessorTime' in l and not l.lstrip().startswith('//'))).lower()).replace('__OWNED_SCOPES__', str(source.count('using var tk = new Ticker(') == 5).lower())
+    program = PROGRAM.replace('__TICKER__', ticker).replace('__ACTIVITY__', activity).replace('__CPU__', cpu_line).replace('__CPU_GUARDED__', str('double cpu = CpuS();' in source and all('try' in l for l in source.splitlines() if 'TotalProcessorTime' in l and not l.lstrip().startswith('//'))).lower()).replace('__OWNED_SCOPES__', str(source.count('using var tk = new Ticker(') == 4).lower())
     (root / 'Program.cs').write_text(program, encoding='utf-8')
     (root / 'test.csproj').write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType>'
         '<TargetFramework>net10.0</TargetFramework><Nullable>disable</Nullable></PropertyGroup></Project>')

@@ -506,9 +506,10 @@ namespace S2A.Dsh
                 ap = AllocProbe.Add("收尾·FsFout/FsAlphaMs/FsUint", ap);
                 var res = JsonNode.Parse(XIo.ReadAllText(Path.Combine(W, Key + ".res.json"))).AsObject();
                 full = DshFlat.GiantFix(full).Item1;   // 巨型着色器的尾部阶梯压平（同 dmsh_build.py giant_fix）
+                if (stage == "ps" || stage == "cs") full = FsSe(full);   // 采样模拟由常量开关并进主入口（FsSe）：出包不再另编 _se 变体库，宿主特化 main0 即得
                 ap = AllocProbe.Add("收尾·res 读 + GiantFix", ap);
                 Save(Key + "_b.metal", full);
-                if (PackOut && (lay != null || fu != null)) Save(Key + "_b.plain.metal", DshFlat.GiantFix(plain).Item1);   // 出包（dsh_batch）才写
+                if (PackOut && (lay != null || fu != null)) Save(Key + "_b.plain.metal", stage == "ps" || stage == "cs" ? FsSe(DshFlat.GiantFix(plain).Item1) : DshFlat.GiantFix(plain).Item1);   // 出包（dsh_batch）才写
                 ap = AllocProbe.Add("收尾·Save _b / plain", ap);
                 var entry = Search(@"(vertex|fragment|kernel)\s+\S+\s+(\w+)\s*\(", src);
                 var dr = DrvReads(src);
@@ -1390,13 +1391,22 @@ namespace S2A.Dsh
         /// <summary>= fs_rd：采样模拟变体（缺口族 31）。main0 里经单个采样器成员采浮点贴图的每次 sample 改成 s2a_bs(贴图, 采样器, s2a_red[id], 其余参数…)：表项 m.w ≠ 0 时用表里两个采样器
         /// （透明黑 / 不透明白边界）各采一次按边界色混合（任意边界色），否则原样采。其中显式 LOD 采 2D / 2D 数组的再包成「(s2a_red[id].m.x != 0.0 ? (s2a_rs(...)) : (s2a_bs(...)))」（min / max 归约），
         /// LOD 取 FsLb 留下的 level((l) + b) 里的 l（或原样 level(l)）；FsLb 给隐式采样插的 level(b) / level(max(b, m)) 不归约。版本行 + RED_HELP + main0 末尾加表参数；没有可改的原样返回</summary>
-        // redNative：目标机原生 min / max 归约（Apple10 GPU 且 iOS / macOS 26 起，同 graphics/metal/gal_samp_caps.h s2a_reduce_native；手机出包时由宿主探针
-        //   s2a_onphone_reduce_native 定，Mac 出包不知道装到哪台机、照旧 false）：宿主在这种机上不给表项写归约（nvn_red.h nvn_red_entry red_native → m.x = 0），
-        //   带显式 level 的足迹归约分支 s2a_rs 永远走不到，不生成；边界色 / 折行两种模拟照旧，候选键集不变
-        internal static string FsRd(string src, bool redNative = false)
+        internal static string FsRd(string src) => Rd(src, false);
+        /// <summary>采样模拟并进主入口（12-10 段 7 提速）：同 FsRd 的改写，每处采样经函数常量 S2A_SE（bool，105）开关——宿主给了才走模拟（s2a_bsg / s2a_rs），
+        /// 不给 = 编译期整段剔除、与原样采样同码。原先 _se 是整份另编一遍的变体库（手机冷出 14679 支、段 7 的 41%）；现在 main0 特化一下就是它，支数不变。
+        /// 归约分支 s2a_rs 照生成（不按出包机定，主库源码与目标机无关；宿主在原生归约的机器上不写 m.x、走不到）。辅助声明（RedHelp + s2a_bsg + 折行标记核）夹在 SE_HELP_BEGIN / SE_HELP_END 之间，
+        /// 成批合编整块提到批顶只编一次（Unity.Src；_se 变体合编时它在各键命名空间里每键一份，单支声明头约 160 ms·路）。声明行 SE_DECL 单独一行，同 FC_DECL 由 Unity.UG 提到批顶</summary>
+        internal static string FsSe(string src) => Rd(src, true);
+        internal const string SE_MARK = "constant bool S2A_SE [[function_constant(105)]];";
+        internal const string SE_DECL = SE_MARK + " constant bool S2A_SE_ON = is_function_constant_defined(S2A_SE) && S2A_SE;";
+        internal const string SE_HELP_BEGIN = "// s2a:samp-emu-help 4 begin (S2A.Dsh FsSe)\n", SE_HELP_END = "// s2a:samp-emu-help end\n";
+        internal static readonly string SeHelp = SE_HELP_BEGIN + RedHelp
+            + "template<typename T, typename... A> static inline auto s2a_bsg(bool on, T t, sampler s, constant S2ASe& q, A... a) -> decltype(t.sample(s, a...)) { return on ? s2a_bs(t, s, q, a...) : t.sample(s, a...); }\n"
+            + SE_HELP_END;
+        static string Rd(string src, bool guarded)
         {
             var ms = Members(src); var ent = s_redEntry.Match(src);
-            if (ms == null || !ent.Success || Has(src, RED_BEGIN)) return src;
+            if (ms == null || !ent.Success || Has(src, RED_BEGIN) || Has(src, SE_MARK)) return src;
             var (_, tex, smp) = ms.Value;
             if (tex.Count == 0 || smp.Count == 0 || Has(ent.Groups[4].Value, $"[[buffer({RED_SLOT})]]")) return src;
             int b0 = ent.Index + ent.Length, b1 = src.IndexOf("\n}\n", b0 - 1, StringComparison.Ordinal);
@@ -1411,9 +1421,9 @@ namespace S2A.Dsh
                 var sm = args.Count > 0 ? Full(@"spvDescriptorSet0\.(\w+)", args[0]) : null;
                 if (sm == null || !sm.Success || !smp.ContainsKey(sm.Groups[1].Value) || args.Count < 2 || elem != "float") continue;
                 long sid = smp[sm.Groups[1].Value]; string q = RED + "[" + sid + "]";
-                string bs = "s2a_bs(spvDescriptorSet0." + t + ", " + string.Join(", ", args.Take(1).Append(q).Concat(args.Skip(1))) + ")";
+                string bs = (guarded ? "s2a_bsg(S2A_SE_ON, spvDescriptorSet0." : "s2a_bs(spvDescriptorSet0.") + t + ", " + string.Join(", ", args.Take(1).Append(q).Concat(args.Skip(1))) + ")";
                 string lv = null;
-                if (!redNative && (args.Count == k + 1 || args.Count == k + 2) && (kind == "texture2d" || kind == "texture2d_array"))
+                if ((args.Count == k + 1 || args.Count == k + 2) && (kind == "texture2d" || kind == "texture2d_array"))
                 {
                     var lb = Full(LbLevel, args[k], RegexOptions.Singleline);
                     if (lb.Success && Int(lb.Groups[2].Value) == sid && Balanced(lb.Groups[1].Value)) lv = lb.Groups[1].Value;
@@ -1427,13 +1437,13 @@ namespace S2A.Dsh
                 if (lv != null)
                 {
                     string rs = "s2a_rs(spvDescriptorSet0." + t + ", " + args[1] + ", " + (arr ? args[2] : "0u") + ", " + lv + ", " + (args.Count > k + 1 ? args[k + 1] : "int2(0)") + ", " + q + ")";
-                    rw = "(" + q + ".m.x != 0.0 ? (" + rs + ") : (" + bs + "))";
+                    rw = "(" + (guarded ? "S2A_SE_ON && " : "") + q + ".m.x != 0.0 ? (" + rs + ") : (" + bs + "))";   // 常量关时短路，不读表
                 }
                 be.Put(st, i, rw); n++;
             }
             if (n == 0) return src;
             main = be.Text(); int p1 = b0 - ")\n{\n".Length;
-            return RED_BEGIN + src[..ent.Index] + RedHelp + "\n" + src[ent.Index..p1] + ", constant S2ASe* " + RED + " [[buffer(" + RED_SLOT + ")]]" + src[p1..b0] + main + src[(b1 + 1)..];
+            return (guarded ? "" : RED_BEGIN) + src[..ent.Index] + (guarded ? SE_DECL + "\n" + SeHelp : RedHelp + "\n") + src[ent.Index..p1] + ", constant S2ASe* " + RED + " [[buffer(" + RED_SLOT + ")]]" + src[p1..b0] + main + src[(b1 + 1)..];
         }
         // 变体的辅助：表项 S2ASe（= nvn_red.h nvn_se_ent）、寻址折回 s2a_rw、取纹素 s2a_rt、边界色混合 s2a_bmix / s2a_bs、足迹归约 s2a_rs
         //   s2a_rs：采样器 LOD = clamp(lod + 偏置, 夹取)，> 0 用缩小过滤、否则放大过滤（l.z：缩小线性 1 + 放大线性 2 + mip 方式 × 4）；mip 无 → 第 0 级、最近 → ceil(l − 0.5) 一级、线性 → 小数时两级；

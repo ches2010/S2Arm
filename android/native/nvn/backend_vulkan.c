@@ -902,6 +902,7 @@ uint64_t nvn_vk_dbg_created(int which) { return which >= 0 && which < OC_N ? __a
 static void pc_drop_view(VkImageView v);
 static void pc_drop_view_fast(struct nvn_gpu_view_s *view, VkImageView v);   // 视图销毁：按反查表只拆它当过的帧缓冲
 static void pc_fb_note_desc(const nvn_gpu_pass_desc *d, int slot, uint32_t gen, VkFramebuffer fb);   // 记「这些附件视图当过这个帧缓冲」
+static _Thread_local struct nvn_gpu_view_s *t_noatt_used;   // 本线程上一次 make_pass 挂的零附件哑视图（没挂为 NULL）：pc_fb_note_desc 紧接着登记反查表
 static void pc_destroy_all(void);
 enum { PIPE_HT_N = 1024 };
 static uint64_t g_desc_ns[4], g_desc_nw, g_desc_sets, g_desc_hit;   // 描述符四步：分配 / 构造写入项 / 写入 / 绑定；写入的描述符条数；重写的组数
@@ -2600,8 +2601,10 @@ static void fill_caps(struct nvn_gpu_vk *vk, const nvn_gpu_open_desc *d) {
     if (g_deswizzle.pipe) c->caps |= NVN_GPU_CAP_GPU_DESWIZZLE;
     c->caps |= NVN_GPU_CAP_BLIT_SCALED;   // vkCmdBlitImage；具体格式对行不行在 nvn_gpu_blit 里逐次按格式特性判
     c->caps |= NVN_GPU_CAP_BLIT_DEPTH_STENCIL; // 辅助绘制拷贝；具体格式仍须有采样与深度模板附件能力
-    // 不声明 NVN_GPU_CAP_NO_ATTACH_PASS（11-15 撤回，#697）：零附件通道在 Mali-G710 r32p1 上让一款大作标题页 / 场景整片发红（d1c76bd63 起，
-    //   关掉即好），根因待查；撤回后回放核心照 11-14 前把不挂目标的笔跳过。后端开零附件通道的能力本身保留（pass_begin / C90 照测）。
+    // 零附件通道（NVN 不挂任何目标照样绘制：片元只写存储 / 只为遮挡计数）。11-15 撤回过（#697：真·零附件通道在 Mali-G710 r32p1 上
+    //   让一款大作整片发红）；撤回后回放核心把这些笔整笔跳过（诊断 no_attachment → pass_begin_failed，安卓 26 张卡约 15 款）。
+    //   现在后端不开真·零附件通道：通道与管线兼容模板都挂一个哑颜色附件（R8、1 样本、写掩码 0、DONT_CARE），驱动看到的是普通单附件通道。
+    c->caps |= NVN_GPU_CAP_NO_ATTACH_PASS;
     // B2：设备 advertise VK_GOOGLE_display_timing 且 debug.s2a.display_timing=1（默认关）才有
     // 每帧实际上屏时刻可报——能力位如实反映 advertise∧启用，时刻取不到时按契约报 UNKNOWN。
     if (vk->dev->has_display_timing) c->caps |= NVN_GPU_CAP_SHOWN_TIME;
@@ -3995,9 +3998,11 @@ static void depth_blit_close(void);   // backend_vulkan_depth_blit.inc
 static void cold_guard_close(void);
 static void easu_close(void);   // backend_vulkan_easu.inc
 static void xfb_scratch_release_locked(void);   // 变换反馈计数占位缓冲（xfb_* 一节）
+static void noatt_dummy_release_all(void);   // 零附件哑附件（定义在 make_pass 前）
 nvn_gpu_rc nvn_gpu_close(uint64_t timeout_ns, nvn_gpu_err *err) {
     if (!g_open) return rc(NVN_GPU_OK);
     if (g_in_callback) return fail(err, NVN_GPU_E_ORDER, "回调里不许 close");
+    noatt_dummy_release_all();   // 零附件哑附件：放引用，在途的由退休机制等完成再销毁
     pthread_mutex_lock(&g_mu);
     if (g.close_active) {
         pthread_mutex_unlock(&g_mu);
@@ -6188,6 +6193,13 @@ void nvn_vk_dbg_shader_share(uint64_t *shared, uint64_t *made) {
     pthread_mutex_unlock(&g_mu);
 }
 
+// 零附件通道的哑颜色附件格式（模板与实际通道同一个）
+#define NOATT_DUMMY_VK_FORMAT VK_FORMAT_R8_UNORM
+static int pipe_noatt(const nvn_gpu_pipe_desc *d) {
+    for (int i = 0; i < 8; i++) if (d->cfmt[i]) return 0;
+    return !d->dfmt && !d->sfmt;
+}
+static _Atomic uint64_t g_noatt_ms_forced;   // 零附件管线要多重采样、按哑附件 1 样本建的份数（读数：遮挡按像素计、不按样本计）
 static VkRenderPass make_pipeline_pass(const nvn_gpu_pipe_desc *d) {
     VkAttachmentDescription att[9];
     VkAttachmentReference col[8];
@@ -6233,6 +6245,19 @@ static VkRenderPass make_pipeline_pass(const nvn_gpu_pipe_desc *d) {
         dref.attachment = natt;
         has_depth = 1;
         natt++;
+    }
+    if (!natt) {   // 零附件管线：与 make_pass 的哑颜色附件同格式同样本数，否则管线与实际通道不兼容
+        memset(&att[0], 0, sizeof att[0]);
+        att[0].format = NOATT_DUMMY_VK_FORMAT;
+        att[0].samples = VK_SAMPLE_COUNT_1_BIT;
+        att[0].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att[0].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att[0].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        att[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        col[0].attachment = 0; col[0].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ncol = 1; natt = 1;
     }
     VkSubpassDescription sp;
     memset(&sp, 0, sizeof sp);
@@ -7104,7 +7129,10 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
     VkPipelineMultisampleStateCreateInfo ms;
     memset(&ms, 0, sizeof ms);
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    ms.rasterizationSamples = (VkSampleCountFlagBits)(d->samples > 1 ? d->samples : 1);
+    const int noatt = pipe_noatt(d);
+    if (noatt && d->samples > 1 && atomic_fetch_add(&g_noatt_ms_forced, 1) == 0)
+        fprintf(stderr, "[s2a] nvk pipe: 零附件管线要 %u 样本，按哑附件 1 样本建（遮挡按像素计）\n", (unsigned)d->samples);
+    ms.rasterizationSamples = (VkSampleCountFlagBits)(d->samples > 1 && !noatt ? d->samples : 1);
     // #977：NVN 透明度转覆盖率（核心字段，不用扩展；同 iOS alphaToCoverageEnabled）。a2c_dither 的抖动样式由实现自定，Vulkan 不给开关。
     ms.alphaToCoverageEnable = d->ms.a2c ? VK_TRUE : VK_FALSE;
 
@@ -7181,6 +7209,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
     // COPY 保留原混合路径；其余操作取代混合。Vulkan 对 float / sRGB 附件自动跳过逻辑运算。
     cbs.logicOpEnable = logic_enabled ? VK_TRUE : VK_FALSE;
     cbs.logicOp = logic_op;
+    if (!ncb && noatt) { memset(&cb[0], 0, sizeof cb[0]); ncb = 1; }   // 哑颜色附件：不混合、写掩码 0
     cbs.attachmentCount = ncb;
     cbs.pAttachments = cb;
 
@@ -7316,7 +7345,7 @@ static nvn_gpu_rc pipe_build_flagged(const nvn_gpu_pipe_desc *d, VkPipelineCreat
             }
         }
     }
-    p->actual_samples = d->samples > 1 ? d->samples : 1;
+    p->actual_samples = d->samples > 1 && !pipe_noatt(d) ? d->samples : 1;
     // 通道外部依赖只挡片元后（pass_deps）：顶点前各阶段（非片元）采样 / 读图像——可能是上一个通道刚写的附件——或者有任何写（和此前的读写排先后），
     //   开着的通道里画这条管线前要先确认此前的附件写对顶点阶段可见（nvn_gpu_draw → pd_draw_check）。任一阶段写存储：画完记「图形存储写」。
     for (int st = 0; st < 5; st++)
@@ -8095,6 +8124,8 @@ static void pc_fb_note_desc(const nvn_gpu_pass_desc *d, int slot, uint32_t gen, 
     for (uint32_t i = 0; i < d->ncolor && i < 8; i++) if (d->color[i].view) pc_fb_note(d->color[i].view, slot, gen, fb);
     if (d->depth.view) pc_fb_note(d->depth.view, slot, gen, fb);
     if (d->stencil.view && d->stencil.view != d->depth.view) pc_fb_note(d->stencil.view, slot, gen, fb);
+    // 零附件通道：帧缓冲挂的是哑视图（make_pass 里选的，同线程紧接着到这里），也要进反查表，否则 close 放哑视图时这项帧缓冲反查不到（C201 自检残留）
+    if (t_noatt_used) pc_fb_note(t_noatt_used, slot, gen, fb);
 }
 static void pc_destroy_all(void) {
     pthread_mutex_lock(&g_pc_mu);
@@ -8116,12 +8147,48 @@ static int pass_p16_reject(struct nvn_gpu_cmd_s *c, const nvn_gpu_pass_desc *d) 
     return 0;
 }
 // 按槽序记录实际挂载的附件，包括同一图像的不同级或层。
+// 零附件通道的哑颜色附件（#697 根修）：按会话缓存，尺寸只增不减（附件可以比帧缓冲大）。旧的不在会话中途放：
+//   它不经 pass_desc 登记引用，在途命令可能还挂着，统一到 close 时放。最多 8 个尺寸档。
+static struct { uint32_t w, h, layers; nvn_gpu_tex t; nvn_gpu_view v; } g_noatt_dummy[8];
+static int g_noatt_n;
+static pthread_mutex_t g_noatt_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct nvn_gpu_view_s *noatt_dummy_view(uint32_t w, uint32_t h, uint32_t layers) {
+    struct nvn_gpu_view_s *out = NULL;
+    pthread_mutex_lock(&g_noatt_mu);
+    for (int i = g_noatt_n - 1; i >= 0 && !out; i--)
+        if (g_noatt_dummy[i].w >= w && g_noatt_dummy[i].h >= h && g_noatt_dummy[i].layers >= layers) out = g_noatt_dummy[i].v;
+    if (!out && g_noatt_n < 8) {
+        uint32_t mw = w, mh = h, ml = layers;   // 新档取已有各档与本次的最大值，后续尽量复用
+        for (int i = 0; i < g_noatt_n; i++) { if (g_noatt_dummy[i].w > mw) mw = g_noatt_dummy[i].w; if (g_noatt_dummy[i].h > mh) mh = g_noatt_dummy[i].h; if (g_noatt_dummy[i].layers > ml) ml = g_noatt_dummy[i].layers; }
+        nvn_gpu_tex_desc td; memset(&td, 0, sizeof td);
+        td.d.target = ml > 1 ? NVN_TEXTURE_TARGET_2D_ARRAY : NVN_TEXTURE_TARGET_2D;
+        td.d.format = NVN_FORMAT_R8; td.d.width = (int)mw; td.d.height = (int)mh; td.d.depth = (int)ml; td.d.levels = 1;
+        td.usage = NVN_GPU_TEX_RENDER | NVN_GPU_TEX_TRANSIENT;
+        nvn_gpu_tex t = NULL; nvn_gpu_view v = NULL; nvn_gpu_err e;
+        if (nvn_gpu_ok(nvn_gpu_tex_create(&td, &t, &e)) && nvn_gpu_ok(nvn_gpu_view_create(t, NULL, &v, &e))) {
+            g_noatt_dummy[g_noatt_n].w = mw; g_noatt_dummy[g_noatt_n].h = mh; g_noatt_dummy[g_noatt_n].layers = ml;
+            g_noatt_dummy[g_noatt_n].t = t; g_noatt_dummy[g_noatt_n].v = v; g_noatt_n++; out = v;
+        } else {
+            if (t) nvn_gpu_tex_release(t);
+            fprintf(stderr, "[s2a] 【红】nvk pass: 零附件通道的哑附件建不出（%ux%ux%u）：%s\n", mw, mh, ml, e.why);
+        }
+    }
+    pthread_mutex_unlock(&g_noatt_mu);
+    return out;
+}
+static void noatt_dummy_release_all(void) {
+    pthread_mutex_lock(&g_noatt_mu);
+    for (int i = 0; i < g_noatt_n; i++) { nvn_gpu_view_release(g_noatt_dummy[i].v); nvn_gpu_tex_release(g_noatt_dummy[i].t); }
+    memset(g_noatt_dummy, 0, sizeof g_noatt_dummy); g_noatt_n = 0;
+    pthread_mutex_unlock(&g_noatt_mu);
+}
 static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9], VkAttachmentDescription att[9],
                               VkAttachmentReference col[8], VkAttachmentReference *dref, uint32_t *natt_out, int *has_depth,
                               struct nvn_gpu_tex_s *att_tex[9], int feedback, uint16_t read_mask,
                               VkExtent2D *granularity) {
     uint32_t a = 0, ncol = 0;
     VkAttachmentReference stencil_ref;
+    t_noatt_used = NULL;
     for (uint32_t i = 0; i < d->ncolor && i < 8; i++) {
         struct nvn_gpu_view_s *v = d->color[i].view;
         if (!v) { col[ncol].attachment = VK_ATTACHMENT_UNUSED; col[ncol].layout = VK_IMAGE_LAYOUT_UNDEFINED; ncol++; continue; }   // 颜色槽里的空位
@@ -8180,6 +8247,25 @@ static VkRenderPass make_pass(const nvn_gpu_pass_desc *d, VkImageView fb_views[9
         if (!fb_views[a]) return VK_NULL_HANDLE;
         *has_depth = 1;
         a++;
+    }
+    if (!a) {   // 零附件通道：挂哑颜色附件（尺寸 ≥ 帧缓冲、R8、1 样本、DONT_CARE），驱动按普通单附件通道走（#697 根修）
+        struct nvn_gpu_view_s *v = noatt_dummy_view(d->w, d->h, d->layers ? d->layers : 1);
+        if (!v) return VK_NULL_HANDLE;
+        t_noatt_used = v;
+        att_tex[0] = v->tex;
+        memset(&att[0], 0, sizeof att[0]);
+        att[0].format = NOATT_DUMMY_VK_FORMAT;
+        att[0].samples = VK_SAMPLE_COUNT_1_BIT;
+        att[0].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att[0].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att[0].initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+        att[0].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+        col[0].attachment = 0; col[0].layout = VK_IMAGE_LAYOUT_GENERAL;
+        fb_views[0] = view_attachment(v, d->layers);
+        if (!fb_views[0]) return VK_NULL_HANDLE;
+        ncol = 1; a = 1;
     }
     (void)stencil_ref;
     VkSubpassDescription sp;

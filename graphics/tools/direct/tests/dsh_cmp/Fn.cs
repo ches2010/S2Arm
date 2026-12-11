@@ -73,7 +73,7 @@ static class Fn
                     "fs_uvx" => DshCompiler.FsUvx(S(0)),
                     "fs_lb" => DshCompiler.FsLb(S(0)),
                     "fs_rd" => DshCompiler.FsRd(S(0)),
-                    "fs_rd_native" => DshCompiler.FsRd(S(0), true),   // 目标机原生归约（Apple10 且系统 26 起）：不生成 s2a_rs 分支，边界色 / 折行照旧（12-09）
+                    "fs_se" => DshCompiler.FsSe(S(0)),   // 采样模拟并进主入口、由函数常量 S2A_SE 开关（12-10）：期望由 fs_rd 金样推出（t_dsh_fn.py）
                     "helper_samples" => DshCompiler.HelperSamples(S(0)),
                     // #1204 T1：同一支 SPIR-V 不加固 / 加固（生产 NxgalSpvCross.Harden）各出一份 MSL（设备那条 SPIRV-Cross，选项同出库 XC）
                     "msl_raw" => nx.Msl(H(0), out var e0) ?? throw new InvalidOperationException(e0),

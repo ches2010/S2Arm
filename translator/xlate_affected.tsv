@@ -32081,3 +32081,4 @@ step	4849a6681ca7d29b	682551e2f7e995b1	3	Maxwell PRMT 四个发射入口（原�
 step	682551e2f7e995b1	6ffaaa74bf5e2024	4	着色器包读法改成建记录索引、按序号现读（PkgRead.Pack，手机档内存）：4 款 68270 条记录新旧两种切法逐字节相同，翻译输入不变，变了 0 键
 step	6ffaaa74bf5e2024	e3387a86b53ecd32	2	采样模拟变体目标机原生 min / max 归约 + ColorOnlyTex 每句只解析一次与拼接右值漏判修复 + 翻译各步分配读数：2 款 21061 键新旧各翻一遍，变了 0 键（对拍于指纹 c05eff1dd6dcb537 的树，其后只改注释；本工具比 _b 主翻译；ColorOnlyTex 另有逐支对拍 15253 支全同）
 step	e3387a86b53ecd32	b0fffbdedeeb124c	3	改写各步攒齐一次拼装（Dsh.cs BackEdits：FsLb / FsRd / FsUvx）+ 污点扫描手写 _数字 标识（Taint.cs，去正则）+ 计划签名并行一次算（Unity / Build.cs）+ 拉取库合批（_bp）：3 款 56936 键新旧各翻一遍（dsh_cmp --pkg --cover，逐键比各产物指纹），翻译失败 改前 0 / 改后 0，变了 0 键
+step	b0fffbdedeeb124c	c319f7bfb037a9f1	0	采样模拟并进主入口（S2A.Dsh FsSe：函数常量 S2A_SE 开关，出包不再另编 _se 变体库）：片元 / 计算 main0 带采样点的都变，但常量关时与原样同码、开时与旧 _se 逐位同（t_nvn_red 对拍），画面不变、旧包照走 _se，不标建议更新

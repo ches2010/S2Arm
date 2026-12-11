@@ -80,6 +80,17 @@ static int mem_read(uint64_t a, void *out, size_t n) {
     return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
 #endif
 }
+#include "reg_raw.inc"   // 崩溃时寄存器指向的原始内存（三端共用：苹果在下面完整报告里调 s2a_reg_raw，安卓 / 鸿蒙在 crash_android_fatal.inc 致命行之后）
+static int s2a_rr_in_module(uint64_t a) { return module_of((void *)(uintptr_t)a) != NULL; }
+#if !(defined(__ANDROID__) || defined(__OHOS__))
+static int s2a_rr_mem_read(uint64_t a, void *out, size_t n) { return mem_read(a, out, n); }
+// 苹果没有 /proc/self/maps：可读性由内核读（vm_read_overwrite）本身判，读不到回失败、不缺页
+void s2a_reg_raw(const uint64_t x[29], uint64_t sp) {
+    static char b[S2A_REG_RAW_CAP];
+    size_t n = s2a_reg_raw_fmt(b, sizeof b, x, sp, s2a_rr_in_module, NULL, s2a_rr_mem_read);
+    if (n) { ssize_t w = write(g_s2a_logfd, b, n); (void)w; }
+}
+#endif
 uint64_t s2a_call_target(uint64_t site, uint64_t *slot) {
     uint32_t w, st[2]; *slot = 0;
     if ((site & 3) || !mem_read(site, &w, 4) || (w & 0xFC000000u) != 0x94000000u) return 0;
@@ -286,6 +297,8 @@ static void on_crash(int sig, siginfo_t *si, void *context) {
     android_crash_fatal(sig, si, u);
 }
 static void android_install(void) {
+    s2a_fatal_in_module = s2a_rr_in_module;   // 寄存器原始内存一段：排除游戏模块地址、且只在 pc 落在游戏模块时打（crash_android_fatal.inc）
+    s2a_fatal_guest_pc = s2a_rr_in_module;
     s2a_android_fault_dispatch_reset();
     for (size_t i = 0; i < S2A_ANDROID_FATAL_SIGNAL_COUNT; ++i) {
         s2a_android_fatal_remember(s2a_android_fatal_signals[i], on_crash);
@@ -725,6 +738,7 @@ static void on_crash(int sig, siginfo_t *si, void *ctx) {
     code_note(pc, lr, fp, uc->uc_mcontext->__ss.__x);
     fault_region_note(sig, si, uc);
     reg_objects(uc);
+    s2a_reg_raw(uc->uc_mcontext->__ss.__x, uc->uc_mcontext->__ss.__sp);
     null_jump_note(uc);
     { uint64_t ht, hl, fs, fh; int fn; s2a_low_holes(&ht, &hl); s2a_fd_usage(&fn, &fs, &fh);   // 资源耗尽类崩溃先看这两样：低区地址 / 文件句柄
       LOG("崩溃时余量：低区空洞合计 %llu MB、最大一块 %llu MB；文件句柄已开 %d 个，软上限 %llu、硬上限 %llu", (unsigned long long)(ht >> 20), (unsigned long long)(hl >> 20), fn, (unsigned long long)fs, (unsigned long long)fh);

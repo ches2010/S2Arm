@@ -623,6 +623,47 @@ static int s2a_android_fatal_dup(int sig, uintptr_t addr, uintptr_t pc) {
     return 0;
 }
 
+// ===== 崩溃时寄存器指向的原始内存（reg_raw.inc，三端共用；12-10）=====
+// 读前先查映射表：整 0x40 字节落在同一个可读段才读（快照完整查快照，快照截断走流式补查；一份映射表都拿不到就不读），
+//   再经内核读（s2a_fatal_pread 同口径）。游戏模块里的地址由 crash.c 装处理器时给的 s2a_fatal_in_module 排除；只编本文件的单测为空
+#include "reg_raw.inc"
+static int (*s2a_fatal_in_module)(uint64_t);
+// 只在 pc 落在游戏模块里时打（同一个判定）：致命处理器也接 NativeAOT 受管空引用（旧处置认领后进程续跑），那条路上每次多读多写
+//   几 KB 会拖慢恢复（真机 t_crash_android_fatal ⑦ 转换链 3 秒内只走完 2 次），而且这段本来就是给游戏野指针看的
+static int (*s2a_fatal_guest_pc)(uint64_t);
+static int s2a_rr_maps_ok(uint64_t a, size_t n) {
+    if (!s2a_maps_len) return 0;
+    if (s2a_maps_trunc) { static s2a_mstream_t st; return s2a_maps_stream(a, &st) && st.rd && st.hi - a >= n; }
+    s2a_seg_t g; return s2a_maps_find(s2a_maps_buf, s2a_maps_len, a, &g) && g.rd && g.hi - a >= n;
+}
+static int s2a_rr_kread(uint64_t a, void *out, size_t n) {
+#if defined(__APPLE__)
+    vm_size_t got = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)a, (vm_size_t)n, (vm_address_t)out, &got) == KERN_SUCCESS && got == n;
+#elif defined(__linux__)
+    struct iovec l = {out, n}, r = {(void *)(uintptr_t)a, n};
+    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
+#else
+    (void)a; (void)out; (void)n; return 0;
+#endif
+}
+static size_t s2a_android_reg_raw(char *out, size_t cap, const void *context) {
+    if (!context) return 0;
+    const ucontext_t *u = context; uint64_t x[29], sp, pc;
+#if defined(__APPLE__) && defined(__aarch64__)
+    for (int i = 0; i < 29; ++i) x[i] = u->uc_mcontext->__ss.__x[i];
+    sp = u->uc_mcontext->__ss.__sp; pc = u->uc_mcontext->__ss.__pc;
+#elif defined(__linux__) && defined(__aarch64__)
+    for (int i = 0; i < 29; ++i) x[i] = u->uc_mcontext.regs[i];
+    sp = u->uc_mcontext.sp; pc = u->uc_mcontext.pc;
+#else
+    (void)u; (void)x; (void)sp; (void)pc; (void)out; (void)cap; (void)s2a_fatal_guest_pc; return 0;   // 非 aarch64：没有 x0–x28 现场，不打；s2a_fatal_guest_pc 只在下面 aarch64 读（crash.c 照常赋值）
+#endif
+#if defined(__aarch64__)
+    if (!s2a_fatal_guest_pc || !s2a_fatal_guest_pc(pc)) return 0;
+    return s2a_reg_raw_fmt(out, cap, x, sp, s2a_fatal_in_module, s2a_rr_maps_ok, s2a_rr_kread);
+#endif
+}
 static void s2a_android_fatal(int sig, const siginfo_t *si, uintptr_t pc, uintptr_t sp, void *context) {
     uintptr_t addr = (uintptr_t)si->si_addr;
     const struct sigaction *old = s2a_android_fatal_chainable(sig, context);
@@ -631,6 +672,8 @@ static void s2a_android_fatal(int sig, const siginfo_t *si, uintptr_t pc, uintpt
         s2a_android_fatal_line(sig, addr, pc, sp, old != NULL, s2a_fatal_ctx_fp(context), s2a_maps_buf, ml);
         static char scene[4096];   // 处理器里不分配：静态缓冲（同址重复已被 dup 压掉，并发两线程同时致命时后写者覆盖前者，只损现场行）
         s2a_fatal_emit(scene, s2a_android_fatal_scene(scene, sizeof scene, context, addr, pc, s2a_maps_buf, ml));
+        static char rraw[S2A_REG_RAW_CAP];   // 排在致命行与现场行之后：这段读写不完，前两段也已落盘
+        s2a_fatal_emit(rraw, s2a_android_reg_raw(rraw, sizeof rraw, context));
     }
     if (old) { s2a_android_fatal_chain(sig, old, si, context); return; }
     // 没有可链回的处理器（旧处置缺省 / 忽略）：恢复旧处置重放 / 重投，与现行一致

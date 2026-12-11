@@ -5,5 +5,5 @@ Ryujinx.Common.dll	1ee08d53fa19ac04
 S2Arm.Gfx.Widen.Shader.dll	f6466c50c90ebc55
 xlate_source	7da374ba58a52ebb
 spirv-cross	1.4.363.0
-metal_macosx	Apple metal version 32023.883 (metalfe-32023.883)
-metal_iphoneos	Apple metal version 32023.883 (metalfe-32023.883)
+metal_macosx	Apple metal version 32023.921 (metalfe-32023.921.6)
+metal_iphoneos	Apple metal version 32023.921 (metalfe-32023.921.6)

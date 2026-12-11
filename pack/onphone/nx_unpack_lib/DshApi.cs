@@ -83,8 +83,6 @@ static unsafe class NxDshApi
             // 编译路数控制器的宿主探针（ios/onphone_pack_shader.m）：余量（App / 整机，MB）与本机核数；取不到按 2 路、核数取 .NET 的
             Metal.PhoneLanes.Wire(dlsym(RTLD_DEFAULT, "s2a_onphone_mem_probe"), dlsym(RTLD_DEFAULT, "s2a_onphone_cpu_cores"));
             Build.Phone = true;
-            // 本机原生 min / max 归约（ios/onphone_pack_shader.m s2a_onphone_reduce_native，Apple10 且 iOS 26 起）：采样模拟变体不生成走不到的归约分支
-            var rn = dlsym(RTLD_DEFAULT, "s2a_onphone_reduce_native"); Metal.RedNative = rn != IntPtr.Zero && ((delegate* unmanaged<int>)rn)() != 0;
             if (a.Length >= 1 && a[0] == "--metal-probe")   // 抽取前先试编（direct_lib.py，同命令行 Program.cs --metal-probe）：编译走宿主回调（Metal.PhoneProbeOnly）
             {
                 int li = Array.IndexOf(a, "--lock"); if (li > 0 && li + 1 < a.Length) Metal.LockPath = a[li + 1];
@@ -103,7 +101,7 @@ static unsafe class NxDshApi
             Console.SetOut(so); Console.SetError(se);
             if (e != null && e != o) e.Dispose();
             o?.Dispose();
-            Metal.SetPhoneCb(IntPtr.Zero); Metal.SrcDir = null; Build.Phone = false; Metal.RedNative = false; Metal.PhoneLanes.Wire(IntPtr.Zero, IntPtr.Zero);
+            Metal.SetPhoneCb(IntPtr.Zero); Metal.SrcDir = null; Build.Phone = false; Metal.PhoneLanes.Wire(IntPtr.Zero, IntPtr.Zero);
         }
     }
 }

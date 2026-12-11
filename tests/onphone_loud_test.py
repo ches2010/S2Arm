@@ -128,9 +128,9 @@ def eta(prior, done, cur, frac, el):
 class Progress(unittest.TestCase):
     def test_s7_frac(self):
         f = lambda p, d, t: round(lib().s2a_opp_s7_frac(p.encode(), d, t, None), 6)
-        self.assertEqual(f('直连库·翻译与收尾', 10, 20), 0.17)        # 0.01 + 0.32 × 0.5
-        self.assertEqual(f('直连库·编批库（MB）', 3614, 3614), 0.6)
-        self.assertEqual(f('直连库·采样模拟变体', 0, 20732), 0.605)
+        self.assertEqual(f('直连库·翻译与收尾', 10, 20), 0.275)       # 0.01 + 0.53 × 0.5
+        self.assertEqual(f('直连库·编批库（MB）', 3614, 3614), 0.98)
+        self.assertEqual(f('直连库·采样模拟变体', 0, 20732), -1)     # 12-10 起没有这段（采样模拟并进 main0）
         self.assertEqual(f('编译着色器库', 3, 5), -1)                 # 步序计数不进段 7 段内比例
         self.assertEqual(f('#dsh_activity', 0, 0), -1)
         k = ctypes.c_long(0)

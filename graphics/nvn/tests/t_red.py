@@ -69,6 +69,16 @@ E2E_FS = ('#include <metal_stdlib>\nusing namespace metal;\n\n'
           '    main0_out out = {};\n'
           '    out.m_0 = float4(spvDescriptorSet0.cp_t_tcb_8.sample(spvDescriptorSet0.cp_t_tcb_8Smplr, float2(0.34375, 0.6875), level(0.0)).x);\n'
           '    return out;\n}\n')
+# --emit-se <计算> <片元> <计算正控>（12-10，采样模拟并进 main0：S2A.Dsh FsSe）：同 --emit / --emit-fs 的主体再经 fs_se（main0 自带模拟、由函数常量 S2A_SE 开关，宿主特化 = 变体）；
+#   正控 = 计算那份把唯一一处采样点的开关换成常量 false（采样点不走模拟），宿主照样特化，读数必须对不上归约期望（t_nvn_red 核它红）
+if sys.argv[1:2] == ['--emit-se']:
+    cs = _call('fs_se', R.fs_lb(E2E)); fs = _call('fs_se', _call('fs_alpha_ms', R.fs_lb(E2E_FS)))
+    for t in (cs, fs):
+        if 'constant bool S2A_SE [[function_constant(105)]];' not in t or 's2a_bsg(S2A_SE_ON, ' not in t or 's2a_red [[buffer(26)]]' not in t: sys.exit('✗ fs_se 没改写端到端核')
+    if cs.count('s2a_bsg(S2A_SE_ON, ') != 1 or cs.count('(S2A_SE_ON && ') != 1: sys.exit('✗ 计算核应恰好一处采样点（一个 s2a_bsg、一个归约判）')
+    bad = cs.replace('s2a_bsg(S2A_SE_ON, ', 's2a_bsg(false, ').replace('(S2A_SE_ON && ', '(false && ')
+    for f, t in zip(sys.argv[2:5], (cs, fs, bad)): open(f, 'w').write(t)
+    sys.exit(0)
 if sys.argv[1:2] in (['--emit'], ['--emit-fs']):
     lb = R.fs_lb(E2E if sys.argv[1] == '--emit' else E2E_FS)
     # 片元照出包的样子再加 Alpha 测试 / 多重采样关的函数常量声明（Dsh.cs FsAlphaMs，族 34 / 37）：变体由同一份翻译改写，带着同样的声明，宿主取它的入口必须先特化
@@ -388,5 +398,23 @@ with tempfile.TemporaryDirectory() as tmp:
         lines = [l for l in r.stdout.splitlines() if l[:1] in ('✓', '✗')]
         for l in lines: ck(l.startswith('✓'), l[2:])
         if r.returncode and not any(l.startswith('✗') for l in lines) or not lines: ck(False, f'定点深度比较执行器退出 {r.returncode}：{(r.stdout + r.stderr).strip()[-300:]}')
+# S（12-10，采样模拟并进 main0：S2A.Dsh FsSe）：两支（计算、片元）经 fs_se 后按出包成批合编（生产 Unity.Src，dsh_batch --unity src）拼一批 + 单键批：
+#   S2A_SE 声明行、辅助块（起止标记夹住）各只一次且在所有键命名空间之前（全局：宿主按编号认常量、批里只编一次声明头）；整批 xcrun metal -c 编得过
+sys.path.insert(0, TOOLS); import dsh_batch   # noqa: E402
+SE_DECL = 'constant bool S2A_SE [[function_constant(105)]];'; SE_HB = '// s2a:samp-emu-help 4 begin (S2A.Dsh FsSe)'
+se_cs = _call('fs_se', R.fs_lb(E2E)); se_fs = _call('fs_se', _call('fs_alpha_ms', R.fs_lb(E2E_FS)))
+ck(all(t.count(SE_DECL) == 1 and t.count(SE_HB) == 1 for t in (se_cs, se_fs)), 'S fs_se：计算 / 片元各一行 S2A_SE 声明、一个辅助块')
+with tempfile.TemporaryDirectory(prefix='t_red_se_') as td:
+    for nm, items in (('两键批', [('aaaaaaaaaaaaaaaa', se_cs), ('bbbbbbbbbbbbbbbb', se_fs)]), ('单键批', [('cccccccccccccccc', se_fs)])):
+        args = []
+        for i, (k, txt) in enumerate(items):
+            f = os.path.join(td, f'{nm}{i}.metal'); open(f, 'w').write(txt); args += [k, f]
+        o = os.path.join(td, f'{nm}.metal'); r = subprocess.run([*dsh_batch.get()[0], '--unity', 'src', o, *args], capture_output=True, text=True)
+        if r.returncode: ck(False, f'S {nm}：dsh_batch --unity src 报错 {(r.stdout + r.stderr).strip()[-300:]}'); continue
+        u = open(o).read(); ns = u.index('namespace n')
+        ck(u.count(SE_DECL) == 1 and u.index(SE_DECL) < ns and u.count(SE_HB) == 1 and u.index(SE_HB) < ns and u.count('kernel void s2a_se_fold()') == 1,
+           f'S {nm}：S2A_SE 声明 {u.count(SE_DECL)} 行、辅助块 {u.count(SE_HB)} 个、折行标记核 {u.count("kernel void s2a_se_fold()")} 个（期望各 1，都在命名空间之前）')
+        r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', o, '-o', os.path.join(td, f'{nm}.air')], capture_output=True, text=True)
+        ck(r.returncode == 0, f'S {nm}：整批 xcrun -sdk macosx metal -c 编过' + ('' if r.returncode == 0 else f'：{r.stderr.strip()[:400]}'))
 print(f't_red：{n} 项，失败 {bad}（GPU 每项 {len(pts)} 个位置）')
 sys.exit(1 if bad else 0)

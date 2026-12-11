@@ -710,13 +710,6 @@ int s2a_onphone_mem_probe(long long out[2]) {
         out[1] = (long long)((((uint64_t)vs.free_count + vs.inactive_count + vs.speculative_count + vs.purgeable_count) * (uint64_t)pg) >> 20);
     return 0;
 }
-// 本机原生 min / max 采样归约（同 graphics/metal/gal_samp_caps.h s2a_reduce_native：系统 26 起且 Apple10 GPU，S2A_SAMP_EMU=1 强制模拟时为 0）：
-//   DshApi 每次出库开头 dlsym 取，1 → 采样模拟变体不生成足迹归约分支（宿主运行时在这种机上不给表项写归约，那段永远走不到）
-int s2a_onphone_reduce_native(void) {
-    const char *e = getenv("S2A_SAMP_EMU"); if (e && !strcmp(e, "1")) return 0;
-    if (@available(macOS 26.0, iOS 26.0, *)) { id<MTLDevice> d = MTLCreateSystemDefaultDevice(); return d && [d supportsFamily:MTLGPUFamilyApple10]; }
-    return 0;
-}
 // 本机核数（路数上限）：activeProcessorCount（A19 Pro = 2 性能 + 4 能效 = 6；编译在服务进程里，能效核也分担）。Mac 替身认 S2A_E2E_CORES 模拟手机
 int s2a_onphone_cpu_cores(void) {
 #if !TARGET_OS_IPHONE

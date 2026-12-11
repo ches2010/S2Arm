@@ -105,6 +105,7 @@ static void read_rt(const tex_t *t, float *px) {
 static NvShader *fixture(id<MTLLibrary> lib) {
     NvShader *s = [NvShader new]; s->stage = 5; strlcpy(s->key, CS_KEY, sizeof s->key);
     s->fn = [lib newFunctionWithName:@"main0"]; REQUIRE(s->fn);
+    REQUIRE(sh_fn_constants(s, lib, @"main0", nil, 5, @(CS_KEY)));   // 同 shader_load：声明了函数常量的先特化；带 S2A_SE（12-10 FsSe）的记下库与入口（se_packed 特化取变体）
     s->ae = [s->fn newArgumentEncoderWithBufferIndex:0]; REQUIRE(s->ae); s->arg_len = s->ae.encodedLength;
     REQUIRE(s->arg_len >= 4 * 8 && !(s->arg_len % 8) && s->arg_len <= NVN_REFL_MAXARG * 8);
     NSDictionary *j = @{ @"route": @"B", @"threadgroup_size": @[@64, @1, @1], @"bindings": @[
@@ -134,7 +135,8 @@ static NvShader *fs_fixture(const char *fsmsl, prog_t *fprog) {
     NvShader *fvs = [NvShader new]; fvs->stage = 0; fvs->fn = [flib newFunctionWithName:@"vs_main"]; REQUIRE(fvs->fn);
     fvs->ae = nil; fvs->arg_len = 8;   // 顶点无 argument buffer 参数（vs_main 只读 vertex_id）
     NSDictionary *jv = @{ @"route": @"B", @"bindings": @[] }; char ev[512]; REQUIRE(!nvn_refl_from_json(jv, &fvs->rf, ev, sizeof ev));
-    NvShader *ffs = [NvShader new]; ffs->stage = 1; strlcpy(ffs->key, FS_KEY, sizeof ffs->key); ffs->fn = lib_entry(flib, @"main0"); REQUIRE(ffs->fn);   // 带函数常量（t_red.py --emit-fs 经 FsAlphaMs）：同 shader_load 先特化
+    NvShader *ffs = [NvShader new]; ffs->stage = 1; strlcpy(ffs->key, FS_KEY, sizeof ffs->key); ffs->fn = [flib newFunctionWithName:@"main0"]; REQUIRE(ffs->fn);
+    REQUIRE(sh_fn_constants(ffs, flib, @"main0", nil, 1, @(FS_KEY)));   // 带函数常量（t_red.py --emit-fs 经 FsAlphaMs；--emit-se 另带 S2A_SE）：同 shader_load 先特化
     ffs->ae = [ffs->fn newArgumentEncoderWithBufferIndex:0]; REQUIRE(ffs->ae); ffs->arg_len = ffs->ae.encodedLength;
     NSDictionary *jf = @{ @"route": @"B", @"bindings": @[
         @{ @"kind": @"tex", @"reg": @0, @"arg_id": @0, @"msl_name": @"cp_t_tcb_8", @"msl_type": @"texture2d<float>" },
@@ -179,16 +181,20 @@ static void reg_case(int c) {   // 配置 c 的采样器注册为 1 + c
 //   sync 1（S2A_SE_SYNC=1）：第一笔就 = min 逐位，管线 fc 0 一条都不建
 //   sync 2（包内，缺口族 31 出包预编：库容器 T_RED_PACK 里有 <键>_se.metallib，种类 51）：后台编队列扣住也不影响，第一笔就 = min 逐位、管线 fc 0 一条都不建（se_packed 同步载）
 //   sync 3（包内批库，11-20）：同 sync 2，变体在两键合编的批库里（函数 s<键>_main0）；反证：宿主只认 main0 时这一路载不到、第一笔是替身 → 红
+static int ffs_has_se(const char *msl) {   // 这份片元核声明了 S2A_SE（编号 105）
+    NSString *t = [NSString stringWithContentsOfFile:@(msl) encoding:NSUTF8StringEncoding error:nil]; return t && [t containsString:@"[[function_constant(105)]]"];
+}
 static int child_async(const char *fsmsl, int sync) {
     alarm(60);
     mtl_init();
     REQUIRE(g_red_emu);
-    if (sync >= 2) { const char *pk = getenv(sync == 3 ? "T_RED_PACK_BATCH" : "T_RED_PACK"); REQUIRE(pk); g_msl_dir = @(pk); }
+    if (sync == 2 || sync == 3) { const char *pk = getenv(sync == 3 ? "T_RED_PACK_BATCH" : "T_RED_PACK"); REQUIRE(pk); g_msl_dir = @(pk); }
+    if (sync == 4) REQUIRE(ffs_has_se(fsmsl));   // 12-10：主入口自带模拟（S2A.Dsh FsSe），没有包、没有 _se
     tex_setup(); reg_case(0);
     static prog_t fprog; NvShader *ffs = fs_fixture(fsmsl, &fprog);
     static tex_t rt[2]; rt_setup(&rt[0], 9); rt_setup(&rt[1], 10);
     float a = val(0, 2, 5), b = val(0, 3, 5), lo = fminf(a, b), hi = fmaxf(a, b), mn = cpu_case(0, 0.34375f, 0.6875f, 0); REQUIRE(a != b && fb(mn) == fb(lo));
-    const char *tag = sync == 3 ? "包内批库" : sync == 2 ? "包内预编" : sync ? "S2A_SE_SYNC=1" : "后台编";
+    const char *tag = sync == 4 ? "主入口常量特化" : sync == 3 ? "包内批库" : sync == 2 ? "包内预编" : sync ? "S2A_SE_SYNC=1" : "后台编";
     float px[16 * 4]; int n;
     // 后台编那一路先扣住 se_kick 的队列，第一笔读回后再放：编好前那一笔是替身由构造保证（10-30 列车 4 次红：gate-host 高负载时编码排在后台编完之后，
     //   第一笔已是变体、管线位集合 0x4；产品行为是对的——编好就用——错在单测假定了时序）
@@ -294,6 +300,12 @@ static int child(const char *msl, int m3, int emu, const char *dump, const char 
     return failures != 0;
 }
 
+static int file_has(const char *path, const char *pat, char *line, size_t n) {   // 文件里第一行匹配扩展正则 pat 的 → line
+    regex_t re; REQUIRE(!regcomp(&re, pat, REG_EXTENDED | REG_NOSUB));
+    FILE *f = fopen(path, "r"); int hit = 0; char l[4096]; line[0] = 0;
+    while (f && !hit && fgets(l, sizeof l, f)) { l[strcspn(l, "\n")] = 0; if (!regexec(&re, l, 0, NULL, 0)) { hit = 1; strlcpy(line, l, n); } }
+    if (f) fclose(f); regfree(&re); return hit;
+}
 // 子进程 stderr（文件）里有没有一行完全符合「[s2a] 归约变体：程序号 <16 位十六进制> 着色器 FS_KEY <how> <x.y> ms」（普查按这一正则汇总）；line：命中的那行
 static int log_has(const char *path, const char *how, char *line, size_t n) {
     char pat[300]; snprintf(pat, sizeof pat, "^\\[s2a\\] 归约变体：程序号 [0-9A-F]{16} 着色器 %s %s [0-9]+\\.[0-9] ms$", FS_KEY, how);
@@ -306,8 +318,9 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc == 7 && !strcmp(argv[1], "--child")) return child(argv[2], atoi(argv[3]), atoi(argv[4]), argv[5], argv[6]);
         if (argc == 4 && !strcmp(argv[1], "--async")) return child_async(argv[2], atoi(argv[3]));
-        // argv[1] / [2] = 计算核原样 / 变体，argv[3] / [4] = 片元核原样 / 变体（t_red.py --emit / --emit-fs）
-        REQUIRE(argc == 5);
+        // argv[1] / [2] = 计算核原样 / 变体，argv[3] / [4] = 片元核原样 / 变体（t_red.py --emit / --emit-fs）；
+        //   argv[5] / [6] / [7] = 主入口自带模拟的计算核 / 片元核 / 计算正控（t_red.py --emit-se，12-10 S2A.Dsh FsSe）
+        REQUIRE(argc == 8);
         int os26 = 0; if (@available(macOS 26.0, *)) os26 = 1;
         char tmpl[] = "/tmp/t_nvn_red.XXXXXX"; REQUIRE(mkdtemp(tmpl));
         // 兜底目录照设备上的样子放：<键>_b.metal（这支的翻译）+ <键>_b.json（本链）+ 之后写的 <键>_se.metal（变体，不比源码旧：dm_shader_se_fresh）
@@ -368,6 +381,60 @@ int main(int argc, char **argv) {
             if (!ok || !hit) { char cmd[400]; snprintf(cmd, sizeof cmd, "tail -40 '%s'", elog); fflush(NULL); system(cmd); }
             unlink(elog);
         }
+        // 12-10 采样模拟并进主入口（S2A.Dsh FsSe，宿主 se_spec）：同四路，主体换成带 S2A_SE 的 main0、兜底目录换成空目录（没有 _se 可找：变体只能来自特化），
+        //   每路照样逐位对 CPU 手算，另与同一路旧变体（_se）的整份读数逐字节相等 = 同输入出同像素
+        char fbe[300]; snprintf(fbe, sizeof fbe, "%s/fb_empty", tmpl); REQUIRE(!mkdir(fbe, 0755));
+        for (int r = 0; r < 4; r++) { int m3 = runs[r][0], emu = runs[r][1]; if (!dumps[r][0]) continue;
+            char d2[300], user[300]; snprintf(d2, sizeof d2, "%s/se%d.bin", tmpl, r); snprintf(user, sizeof user, "%s/pso_user_se%d.tsv", tmpl, r);
+            fflush(NULL); pid_t pid = fork(); REQUIRE(pid >= 0);
+            if (!pid) {
+                if (m3) setenv("NXGAL_BE", "mtl3", 1); else unsetenv("NXGAL_BE");
+                if (emu) setenv("S2A_SAMP_EMU", "1", 1); else unsetenv("S2A_SAMP_EMU");
+                setenv("S2A_SE_SYNC", "1", 1); setenv("DM_MSL_FALLBACK", fbe, 1);
+                setenv("DM_NVN_ENC_THREAD", "0", 1); setenv("DM_PRESENT_LINK", "0", 1); setenv("DM_PSO_USER", user, 1);
+                execl(argv[0], argv[0], "--child", argv[5], m3 ? "1" : "0", emu ? "1" : "0", d2, argv[6], (char *)NULL); _exit(127);
+            }
+            int st = 0; pid_t w; do { w = waitpid(pid, &st, 0); } while (w < 0 && errno == EINTR); REQUIRE(w == pid);
+            int ok = WIFEXITED(st) && WEXITSTATUS(st) == 0; bad += !ok; nrun++; unlink(user);
+            printf("%s process 主入口常量特化 Metal %d %s (status=%d)\n", ok ? "PASS" : "FAIL", m3 ? 3 : 4, emu ? "S2A_SAMP_EMU=1 S2A_SE_SYNC=1" : "native", st);
+            static uint8_t a0[NRUN * NPAD * 4], a1[NRUN * NPAD * 4]; FILE *f0 = fopen(dumps[r], "rb"), *f1 = fopen(d2, "rb");
+            size_t n0 = f0 ? fread(a0, 1, sizeof a0, f0) : 0, n1 = f1 ? fread(a1, 1, sizeof a1, f1) : 0; if (f0) fclose(f0); if (f1) fclose(f1); unlink(d2);
+            int eq = n0 == sizeof a0 && n1 == sizeof a1 && !memcmp(a0, a1, sizeof a0); bad += !eq;
+            printf("%s 主入口常量特化 vs 旧 _se 变体 Metal %d %s：%d 配置 × %d 位置读数逐字节相等%s\n", eq ? "PASS" : "FAIL", m3 ? 3 : 4, emu ? "模拟" : "本机能力", NRUN, NP, eq ? "" : "（不等）");
+        }
+        // 正控：计算核唯一一处采样点的开关换成 false（不走模拟），S2A_SAMP_EMU=1 Metal 4 —— 子进程必须红在归约读数上（不是装配失败）
+        { char out[300], err[300], user[300]; snprintf(out, sizeof out, "%s/pc.out", tmpl); snprintf(err, sizeof err, "%s/pc.err", tmpl); snprintf(user, sizeof user, "%s/pso_user_pc.tsv", tmpl);
+          fflush(NULL); pid_t pid = fork(); REQUIRE(pid >= 0);
+          if (!pid) {
+              int fo = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644), fe = open(err, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (fo < 0 || fe < 0 || dup2(fo, 1) < 0 || dup2(fe, 2) < 0) _exit(126);
+              unsetenv("NXGAL_BE"); setenv("S2A_SAMP_EMU", "1", 1); setenv("S2A_SE_SYNC", "1", 1); setenv("DM_MSL_FALLBACK", fbe, 1);
+              setenv("DM_NVN_ENC_THREAD", "0", 1); setenv("DM_PRESENT_LINK", "0", 1); setenv("DM_PSO_USER", user, 1);
+              char d3[300]; snprintf(d3, sizeof d3, "%s/pc.bin", tmpl);
+              execl(argv[0], argv[0], "--child", argv[7], "0", "1", d3, argv[6], (char *)NULL); _exit(127);
+          }
+          int st = 0; pid_t w; do { w = waitpid(pid, &st, 0); } while (w < 0 && errno == EINTR); REQUIRE(w == pid);
+          char line[4096]; int red = WIFEXITED(st) && WEXITSTATUS(st) == 1 && file_has(out, "^FAIL Metal 4 S2A_SAMP_EMU=1.* min ", line, sizeof line) && !file_has(err, "FAIL setup", line, sizeof line);
+          bad += !red; nrun++;
+          printf("%s 正控（一处采样点不走模拟）：子进程%s（status=%d），归约读数行%s\n", red ? "PASS" : "FAIL", red ? "红" : "没按期望红", st, red ? "报 FAIL" : "没有 FAIL 或是装配失败");
+          if (!red) { char cmd[700]; snprintf(cmd, sizeof cmd, "tail -20 '%s' '%s'", out, err); fflush(NULL); system(cmd); }
+          char d3[300]; snprintf(d3, sizeof d3, "%s/pc.bin", tmpl); unlink(d3); unlink(out); unlink(err); unlink(user); }
+        // 片元首遇：主入口自带模拟时第一笔就是变体（se_packed 在提交线程上同步特化，后台队列扣住也不影响），日志「包内完成 <x.y> ms」= 首遇特化耗时
+        { char user[300], elog[300]; snprintf(user, sizeof user, "%s/pso_user_a4.tsv", tmpl); snprintf(elog, sizeof elog, "%s/err_a4.log", tmpl);
+          fflush(NULL); pid_t pid = fork(); REQUIRE(pid >= 0);
+          if (!pid) {
+              int fd = open(elog, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (fd < 0 || dup2(fd, 2) < 0) _exit(126);
+              unsetenv("NXGAL_BE"); setenv("S2A_SAMP_EMU", "1", 1); unsetenv("S2A_SE_SYNC"); setenv("DM_MSL_FALLBACK", fbe, 1);
+              setenv("DM_NVN_ENC_THREAD", "0", 1); setenv("DM_PRESENT_LINK", "0", 1); setenv("DM_PSO_USER", user, 1);
+              execl(argv[0], argv[0], "--async", argv[6], "4", (char *)NULL); _exit(127);
+          }
+          int st = 0; pid_t w; do { w = waitpid(pid, &st, 0); } while (w < 0 && errno == EINTR); REQUIRE(w == pid);
+          int ok = WIFEXITED(st) && WEXITSTATUS(st) == 0; bad += !ok; nrun++; unlink(user);
+          printf("%s process Metal 4 S2A_SAMP_EMU=1 主入口常量特化 (status=%d)\n", ok ? "PASS" : "FAIL", st);
+          char line[4096]; int hit = log_has(elog, "包内完成", line, sizeof line); bad += !hit;
+          printf("%s 日志行格式（主入口常量特化，首遇耗时）：%s\n", hit ? "PASS" : "FAIL", hit ? line : "没有「包内完成 <x.y> ms」那行");
+          if (!ok || !hit) { char cmd[400]; snprintf(cmd, sizeof cmd, "tail -40 '%s'", elog); fflush(NULL); system(cmd); }
+          unlink(elog); }
+        rmdir(fbe);
         // 四路输出两两逐位相等（原生 vs 模拟、Metal 4 vs 3）
         static uint8_t ref[NRUN * NPAD * 4], cur[NRUN * NPAD * 4]; int have = 0, same = 1, ncmp = 0;
         for (int r = 0; r < 4; r++) { if (!dumps[r][0]) continue; FILE *f = fopen(dumps[r], "rb"); if (!f) { same = 0; continue; }
