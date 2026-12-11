@@ -19,6 +19,7 @@
 // 反证：keys_hash 不置零 → A / B 的 v2 期望红；去掉兜底（不调 nvn_be_shader_key_pick）→ ①⑤ 红；兜底先查 v1 → ④ 红
 #include "../gfx/nvn/nvn_mtl.m"
 
+int s2a_hle_pk_save(FILE *f);
 int s2a_hle_pk_load(FILE *f);   // hle_nvn.c：读档放回程序键表
 static unsigned checks, failures;
 #define REQUIRE(c) do { if (!(c)) { fprintf(stderr,"SETUP FAIL %s:%d %s\n",__FILE__,__LINE__,#c); exit(2); } } while (0)
@@ -67,6 +68,29 @@ static void restore(NSString *path, prog_t *p, uint64_t serial, const uint8_t ke
     f = fopen(path.fileSystemRepresentation, "rb"); REQUIRE(f && s2a_hle_pk_load(f) >= 0); fclose(f);
     REQUIRE(prog_key(p, 0, got_pk));
     uint8_t ks[6][8], ok = 0; REQUIRE(nvn_prog_snap_get(serial, ks, &ok, NULL) && (ok & 1)); memcpy(got_snap, ks[0], 8);
+}
+// 帧录写出仍按旧格式逐条序列化快照及键组，槽位结构和探测顺序不进文件。
+static void check_saved_snapshots(void) {
+    FILE *f = tmpfile();
+    REQUIRE(f);
+    int n = s2a_hle_pk_save(f);
+    rewind(f);
+    uint64_t key_count, snap_count;
+    REQUIRE(n >= 0 && fread(&key_count, sizeof key_count, 1, f) == 1 && key_count == (uint64_t)n);
+    REQUIRE(fseek(f, n * (long)sizeof(pk_rec_mirror), SEEK_CUR) == 0);
+    REQUIRE(fread(&snap_count, sizeof snap_count, 1, f) == 1);
+    uint64_t seen = 0;
+    for (uint64_t i = 0; i < snap_count; i++) {
+        prog_t snap;
+        pk_mirror keys, live;
+        REQUIRE(fread(&snap, sizeof snap, 1, f) == 1 && fread(&keys, sizeof keys, 1, f) == 1);
+        const prog_t *p = nvn_prog_snap_get(snap.serial, live.key, &live.ok, live.stage);
+        REQUIRE(p && !memcmp(&snap, p, sizeof snap) && !memcmp(&keys, &live, sizeof keys));
+        REQUIRE(snap.serial >= 0x7e5701 && snap.serial <= 0x7e5703);
+        seen |= UINT64_C(1) << (snap.serial - 0x7e5701);
+    }
+    CHECK(snap_count == 3 && seen == 7 && fgetc(f) == EOF, "帧录按旧格式写出三个已恢复快照及对应键");
+    fclose(f);
 }
 static void hex2(const char *h, uint8_t k[8]) { for (int i = 0; i < 8; i++) { unsigned v; sscanf(h + 2 * i, "%2x", &v); k[i] = (uint8_t)v; } }
 
@@ -127,6 +151,8 @@ int main(void) {
           CHECK([hex8(a) isEqual:@"404d87c7549fd09c"] && [hex8(b) isEqual:@"404d87c7549fd09c"], "R2 读档：包表本身有第 1 代 → 保持（实得 %s / %s）", hex8(a).UTF8String, hex8(b).UTF8String);
           use_map_alias(root, @"r3", @[@"e0d0ef6990987e99"], nil); restore(pk, calloc(1, sizeof(prog_t)), 0x7e5703, v1, a, b);
           CHECK([hex8(a) isEqual:@"404d87c7549fd09c"] && [hex8(b) isEqual:@"404d87c7549fd09c"], "R3 读档：没有别名表 → 保持原样（实得 %s / %s）", hex8(a).UTF8String, hex8(b).UTF8String); }
+
+        check_saved_snapshots();
 
         // Switch 2 键规则不变（nvn2.h nvn2_key，本次未改）
         { static uint8_t n2[0xe0]; for (unsigned i = 0; i < sizeof n2; i++) n2[i] = (uint8_t)(i * 5 + 1);
