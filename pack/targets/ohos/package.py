@@ -268,6 +268,11 @@ def verify(path: Path) -> dict:
         problems.append('缺 game/ 资源树')
     if 'game/icon.jpg' not in names:
         problems.append('缺 game/icon.jpg')
+    # 外壳 checkGame 硬性要求 <moduleDirectory>/graphics.v1.json（直连图形描述符），缺了会禁用开始
+    if isinstance(ready, dict):
+        _md = ready.get('moduleDirectory') or 'ohos'
+        if f'{_md}/graphics.v1.json' not in names:
+            problems.append(f'缺 {_md}/graphics.v1.json（外壳会报「没有直连图形库」）')
     if isinstance(ready, dict):
         if not TITLE_RE.match(str(ready.get('titleId', ''))):
             problems.append(f'ready.json.titleId 不合法：{ready.get("titleId")!r}')
