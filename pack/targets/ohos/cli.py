@@ -79,6 +79,36 @@ def read_title_id(root):
     return '%016X' % struct.unpack_from('<Q', data, head + 0x10)[0]
 
 
+def find_native_root(base):
+    """在给定路径或其子目录里找 native SDK（含 llvm/bin/clang 与 llvm/bin/ld.lld）。
+
+    兼容两种布局：公开 SDK 的 <sdk>/26.0.0/native，以及 DevEco/命令行工具里
+    <sdk>/default/openharmony/native 这类多层嵌套。同一树里 openharmony 与 hms 都有时优先 openharmony。
+    """
+    base = Path(base)
+    if (base / 'llvm/bin/clang').is_file() and (base / 'llvm/bin/ld.lld').is_file():
+        return base.resolve()
+    if not base.is_dir():
+        return None
+    found = []
+    root_depth = len(base.parts)
+    for dirpath, dirnames, _ in os.walk(base):
+        depth = len(Path(dirpath).parts) - root_depth
+        if depth > 6:
+            dirnames[:] = []
+            continue
+        if 'llvm' in dirnames and Path(dirpath).name == 'native':
+            cand = Path(dirpath)
+            if (cand / 'llvm/bin/clang').is_file() and (cand / 'llvm/bin/ld.lld').is_file():
+                found.append(cand)
+    if not found:
+        return None
+    for c in found:
+        if 'openharmony' in c.parts:
+            return c.resolve()
+    return found[0].resolve()
+
+
 def resolve_sdk(explicit):
     candidates = []
     if explicit:
@@ -87,9 +117,10 @@ def resolve_sdk(explicit):
         candidates.append(Path(os.environ['OHOS_SDK']))
     candidates.append(Path.home() / '.cache/s2arm-ohos-emu/sdk/26.0.0/native')
     for c in candidates:
-        if (c / 'llvm/bin/clang').is_file() and (c / 'llvm/bin/ld.lld').is_file():
-            return c.resolve()
-    die('找不到 OHOS native SDK（需 llvm/bin/clang 与 llvm/bin/ld.lld）：用 --native-sdk 指定')
+        found = find_native_root(c)
+        if found:
+            return found
+    die('找不到 OHOS native SDK（需 llvm/bin/clang 与 llvm/bin/ld.lld）：用 --native-sdk 指到 SDK 根或 native 目录')
 
 
 def ensure_rewriter(work, dry):
