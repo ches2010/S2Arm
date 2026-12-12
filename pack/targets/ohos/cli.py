@@ -297,6 +297,46 @@ def assemble(root, work, key, title, version, module_dir, modules, aspect, patch
                 link_or_copy(so, hap_libs / so.name)
         print(f'  模块目录 {module_dir}/：{len(modules)} 组 *.patched.bin/*.fixups.tsv/*.gates.tsv + 载体 .so')
         print(f'  HAP 载体（要注入 libs/arm64-v8a/）：{hap_libs}（{len(list(hap_libs.glob("*.so")))} 个）')
+
+        # 直连图形描述符：外壳 checkGame 硬性要求 <module_dir>/graphics.v1.json 存在，
+        # 否则禁用「开始游戏」并提示「没有直连图形库」。消费端 C1 测试明确接受空库
+        # （files: [] + profiles: []），所以这里给一个 schema 合法的空库描述符：
+        # 外壳放行、引擎按需编译 shader。真正的预编译库要 direct_library.py 从设备抓取的
+        # shader 结果构建（上游流程，鸿蒙侧未接）。
+        def sha_file(path: Path) -> str:
+            h = hashlib.sha256()
+            h.update(path.read_bytes())
+            return h.hexdigest()
+
+        rows = []
+        for m in modules:
+            for suffix in ('.patched.bin', '.fixups.tsv', '.gates.tsv'):
+                f = mod_root / f'{m}{suffix}'
+                rows.append(f'{m}{suffix}\t{sha_file(f)}')
+        module_set = hashlib.sha256('\n'.join(sorted(rows)).encode()).hexdigest()
+        romfs_img = pack_root / 'game' / 'romfs.std'
+        if romfs_img.is_file():
+            content_root = sha_file(romfs_img)
+        else:
+            game_rows = sorted(f'{p.relative_to(pack_root / "game").as_posix()}\t{sha_file(p)}'
+                               for p in (pack_root / 'game').rglob('*') if p.is_file())
+            content_root = hashlib.sha256('\n'.join(game_rows).encode()).hexdigest()
+        descriptor = {
+            'schema': 's2a-graphics-v1',
+            'titleId': title,
+            'gameContentRoot': 'sha256-' + content_root,
+            'moduleSetDigest': 'sha256-' + module_set,
+            'frontend': 'nvn',
+            'backend': 'vulkan-direct',
+            'directABI': 1,
+            'translatorClosure': 's2a-dc1-' + '0' * 64,
+            'sourceParserVersion': 1,
+            'profiles': [],
+            'files': [],
+            'runtimeCompilerABI': 's2a-direct-compile-v1',
+        }
+        (mod_root / 'graphics.v1.json').write_text(json.dumps(descriptor, indent=2), encoding='utf-8')
+        print(f'  graphics.v1.json：空库描述符（无预编译 shader，引擎按需编译；真库需 direct_library.py 抓取）')
     ready = {
         'titleId': title,
         'version': version,
