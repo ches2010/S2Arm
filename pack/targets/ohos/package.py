@@ -278,10 +278,15 @@ def verify(path: Path) -> dict:
         if not DIR_RE.match(str(module_dir)):
             problems.append(f'moduleDirectory 不合法：{module_dir!r}')
         elif isinstance(modules, list):
-            missing = [m for m in modules if f'{module_dir}/{m}' not in names and
-                       not any(n.startswith(f'{module_dir}/{m}.') for n in names)]
-            if missing:
-                problems.append(f'包里找不到模块：{missing}')
+            # 宿主 s2a_module_map(dir, name) 按扁平文件名读：<dir>/<name>.patched.bin 与
+            # <dir>/<name>.fixups.tsv，同前缀再找 <name>.gates.tsv（signed_module.c 用它校验闸口）。
+            need = []
+            for m in modules:
+                for suffix in ('.patched.bin', '.fixups.tsv', '.gates.tsv'):
+                    if f'{module_dir}/{m}{suffix}' not in names:
+                        need.append(f'{module_dir}/{m}{suffix}')
+            if need:
+                problems.append('包里缺模块文件（宿主按扁平名读，不是子目录）：' + '、'.join(need))
         aspect = ready.get('presentationAspect')
         if aspect is not None and not ASPECT_RE.match(str(aspect)):
             problems.append(f'presentationAspect 不合法：{aspect!r}')
