@@ -269,7 +269,30 @@ def assemble(root, work, key, title, version, module_dir, modules, aspect, patch
         target_cover = pack_root / 'game' / 'icon.jpg'
         if Path(cover).resolve() != target_cover.resolve():
             link_or_copy(Path(cover), target_cover)
-        shutil.copytree(carriers, pack_root / module_dir)
+        # 模块目录：宿主 s2a_module_map(dir, name) 按扁平名字读
+        # <dir>/<name>.patched.bin + <dir>/<name>.fixups.tsv，同前缀找 <name>.gates.tsv。
+        # 载体 .so 由 signed_module.c 以裸 soname dlopen，必须进 HAP 的 libs/arm64-v8a/；
+        # 这里同时留一份在 hap-libs/ 供注入，包内也放一份（不生效也不碍事）。
+        mod_root = pack_root / module_dir
+        mod_root.mkdir(parents=True, exist_ok=True)
+        hap_libs = work / 'hap-libs'
+        if hap_libs.exists():
+            shutil.rmtree(hap_libs)
+        hap_libs.mkdir(parents=True)
+        for m in modules:
+            for suffix in ('.patched.bin', '.fixups.tsv', '.gates.tsv'):
+                src = work / f'{m}{suffix}'
+                if not src.is_file():
+                    die(f'缺 {src}：改写没出这个文件，装载器会读不到')
+                link_or_copy(src, mod_root / src.name)
+            found = sorted((carriers / m).glob('libs2a_guest_*.so')) if (carriers / m).is_dir() else []
+            if not found:
+                die(f'模块 {m} 没找到载体 .so（{carriers / m}）')
+            for so in found:
+                link_or_copy(so, mod_root / so.name)
+                link_or_copy(so, hap_libs / so.name)
+        print(f'  模块目录 {module_dir}/：{len(modules)} 组 *.patched.bin/*.fixups.tsv/*.gates.tsv + 载体 .so')
+        print(f'  HAP 载体（要注入 libs/arm64-v8a/）：{hap_libs}（{len(list(hap_libs.glob("*.so")))} 个）')
     ready = {
         'titleId': title,
         'version': version,
