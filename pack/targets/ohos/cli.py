@@ -140,10 +140,12 @@ def ensure_rewriter(work, dry):
         deps_env = str(target)
     env = dict(os.environ, S2A_REWRITER_DEPS=str(deps_env))
     if not dry:
+        print('  编译/定位 C 改写器（首次会编 Capstone+LZ4，约 2–5 分钟；这期间无输出属正常）', flush=True)
         out = run([probe, REPO / 'pack/rewriter.py', 'c-path'], env=env, capture=True)
         binary = out.stdout.strip().splitlines()[-1]
         if not Path(binary).is_file():
             die(f'pack/rewriter.py c-path 没给出可用二进制：{binary}')
+        print(f'  改写器 {binary}', flush=True)
         return Path(binary), env
     return Path("<build/rewriter-cli/*/s2a-rewrite>"), env
 
@@ -179,6 +181,7 @@ def rewrite_modules(root, work, binary, rewriter_env, modules, widen_tsv, dry):
         if dry:
             print(f'  $ S2A_TARGET=ohos {" ".join(str(x) for x in argv)}')
             continue
+        print(f'  {m}: 改写中…（{nso.stat().st_size} B，几十秒到两分钟）', flush=True)
         r = subprocess.run([str(x) for x in argv], env=env, capture_output=True, text=True)
         (work / f'{m}.rewrite.log').write_text((r.stdout or '') + (r.stderr or ''), encoding='utf-8')
         patched = work / f'{m}.patched.bin'
