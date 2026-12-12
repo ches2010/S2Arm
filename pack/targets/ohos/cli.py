@@ -195,6 +195,14 @@ def build_carriers(work, sdk, modules, dry):
     return carriers
 
 
+def link_or_copy(src, dst):
+    # 同一文件系统用硬链接省盘（云笔记本盘小、游戏大）；跨盘回退复制
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
 def assemble(root, work, key, title, version, module_dir, modules, aspect, patch, icon, carriers, dry):
     step('组装包根（ready.json / s2arm-import.json / game / 模块目录）')
     pack_root = work / 'pack-root'
@@ -202,14 +210,31 @@ def assemble(root, work, key, title, version, module_dir, modules, aspect, patch
         if pack_root.exists():
             shutil.rmtree(pack_root)
         (pack_root / 'game').mkdir(parents=True)
-        # romfs 内容平铺进 game/（宿主把 game 当 RomFS 根）；封面固定 game/icon.jpg
+        # 解包器（pack/nx_unpack）两种资源形态都收：romfs/ 散文件，或 romfs.std 标准镜像。
+        # 宿主把 game 当 RomFS 根；封面固定 game/icon.jpg（解包器把 icon.jpg 放在产物根）。
         romfs = root / 'romfs'
+        image = root / 'romfs.std'
         if romfs.is_dir():
-            shutil.copytree(romfs, pack_root / 'game', dirs_exist_ok=True)
-        if icon:
-            shutil.copyfile(icon, pack_root / 'game' / 'icon.jpg')
-        elif not (pack_root / 'game' / 'icon.jpg').is_file():
-            die('game/icon.jpg 缺失：给 --icon，或确保 romfs 里有 icon.jpg')
+            for p in romfs.rglob('*'):
+                target = pack_root / 'game' / p.relative_to(romfs)
+                if p.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    link_or_copy(p, target)
+            print(f'  资源：romfs/ 散文件 → game/')
+        elif image.is_file():
+            link_or_copy(image, pack_root / 'game' / 'romfs.std')
+            print(f'  资源：romfs.std 镜像 → game/romfs.std（{image.stat().st_size} B）')
+        else:
+            die('产物根里既没有 romfs/ 也没有 romfs.std：解包没出资源？')
+        cover = icon or next((c for c in (root / 'icon.jpg', root / 'romfs' / 'icon.jpg',
+                                          pack_root / 'game' / 'icon.jpg') if c.is_file()), None)
+        if not cover:
+            die('封面 icon.jpg 找不到：用 --icon 指定，或让解包产物根自带 icon.jpg')
+        target_cover = pack_root / 'game' / 'icon.jpg'
+        if Path(cover).resolve() != target_cover.resolve():
+            link_or_copy(Path(cover), target_cover)
         shutil.copytree(carriers, pack_root / module_dir)
     ready = {
         'titleId': title,
