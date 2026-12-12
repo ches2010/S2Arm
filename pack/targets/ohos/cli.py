@@ -215,6 +215,10 @@ def check_fixups_target(work, modules):
 def build_carriers(work, sdk, modules, dry):
     step('生成已签名模块载体（ohos/build_signed_modules.py）')
     carriers = work / 'carriers'
+    if not dry and carriers.exists():
+        # 生成器对每个模块用 exist_ok=False 建目录，重跑时必须先清掉上一轮产物
+        print(f'  清掉上一轮载体目录 {carriers}', flush=True)
+        shutil.rmtree(carriers)
     argv = [sys.executable, REPO / 'ohos/build_signed_modules.py',
             '--input', work, '--output', carriers, '--native-sdk', sdk, '--modules', *modules]
     if dry:
