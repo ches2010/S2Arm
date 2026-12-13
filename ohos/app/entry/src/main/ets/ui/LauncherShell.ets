@@ -31,6 +31,7 @@ export struct LauncherShell {
   onControls: () => void = () => {};
   onDiagnostics: () => void = () => {};
   onFavorite: () => void = () => {};
+  onDelete: (key: string) => void = () => {};
   @State sortIndex: number = 0;
   @State query: string = '';
   @State pageWidth: number = 360;
@@ -337,6 +338,12 @@ export struct LauncherShell {
               Column() {
                 this.settingsRow($r('sys.symbol.square_grid_2x2'), $r('app.string.touch_layout'), this.touchValue, 's2arm-detail-touch', this.onControls)
               }.borderRadius(R.lg).backgroundColor(C.elevated).clip(true)
+              Row() {
+                Text('删除游戏').fontSize(15).fontColor('#FF7A6B').layoutWeight(1)
+                Text('释放空间').fontSize(12).fontColor('#FF7A6B').opacity(0.8)
+              }.id('s2arm-detail-delete').width('100%').height(52).padding({ left: 20, right: 20 })
+                .borderRadius(R.lg).backgroundColor('#14FF7A6B')
+                .onClick(() => { this.onDelete(this.current()!.key); })
             }.alignItems(HorizontalAlign.Start).padding({ left: this.inset(), right: this.inset(), top: 8, bottom: 40 })
               .width('100%')
           }.width('100%').height('100%').scrollBar(BarState.Off).edgeEffect(EdgeEffect.Spring)
