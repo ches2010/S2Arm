@@ -57,13 +57,29 @@ def run(argv, cwd=None, env=None, capture=False):
     return result
 
 
+def horizon_rank(name):
+    """Horizon 装载序：main → subsdk0..N → sdk。
+
+    引擎按此顺序装载模块并校验名单（打乱顺序会直接 abort：
+    「装载：模块名单不是 Horizon 序」）。文件名按字母序排会得到
+    main, sdk, subsdk0 —— sdk 在 subsdk 之前，正是真机上炸掉的那一种。
+    """
+    if name == 'main':
+        return (0, 0)
+    if name == 'sdk':
+        return (2, 0)
+    m = re.match(r'^subsdk(\d+)$', name)
+    return (1, int(m.group(1)) if m else 999)
+
+
 def module_names(root):
     exefs = root / 'exefs'
     if not (exefs / 'main').is_file():
         die(f'{exefs} 里没有 main（不是解包产物根？）')
     if not (exefs / 'main.npdm').is_file():
         die(f'{exefs} 里没有 main.npdm（程序号从它取；缺了出不了包）')
-    names = sorted(p.name for p in exefs.iterdir() if p.is_file() and MODULE_RE.match(p.name))
+    names = sorted((p.name for p in exefs.iterdir() if p.is_file() and MODULE_RE.match(p.name)),
+                   key=horizon_rank)
     if 'main' not in names:
         die('exefs 里没有 main 模块')
     return names
