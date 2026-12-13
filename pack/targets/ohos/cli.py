@@ -353,6 +353,13 @@ def assemble(root, work, key, title, version, module_dir, modules, aspect, patch
         }
         (mod_root / 'graphics.v1.json').write_text(json.dumps(descriptor, indent=2), encoding='utf-8')
         print(f'  graphics.v1.json：空库描述符（无预编译 shader，引擎按需编译；真库需 direct_library.py 抓取）')
+
+        # GPU 驱动模块名单：引擎直连装载时会 open 这个文件，打不开直接 FATAL
+        # （「出包每款必写，缺了 / 打不开不能当没有驱动模块照装」）。它的作用是列出
+        # 客体自带的 GPU 驱动模块名——那些模块不装载、由直连图形层代答。本包的游戏
+        # exefs 里没有驱动模块，所以写空表（0 行 = 没有驱动模块），但文件必须在。
+        (mod_root / 'gpu_drivers.tsv').write_text('', encoding='utf-8')
+        print('  gpu_drivers.tsv：0 行（本包无客体 GPU 驱动模块；文件在，引擎才肯继续）')
     ready = {
         'titleId': title,
         'version': version,
