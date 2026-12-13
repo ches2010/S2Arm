@@ -1,0 +1,105 @@
+name: ohos-hap
+
+# 把「外壳 HAP + 引擎 + 游戏载体」合成一个可直接签名的 HAP。
+# 输入来自三处：
+#   - 外壳 HAP：本仓库 ohos-shell 最近一次成功 run 的产物
+#   - 引擎：本仓库 ohos-engine 最近一次成功 run 的产物（取 stripped，改名 libS2AEngine.so）
+#   - 游戏载体（libs2a_guest_*.so）：由 pack/targets/ohos/cli.py 在打包机产出，
+#     放到任意可直链下载的地方（GitHub release 资产 / 你自己的链接），把 zip 链接填到
+#     carriers_url。载体含游戏派生代码，按上游口径不提交进仓库。
+# 产物：s2arm-final.hap（未签名），下载后自签、覆盖安装。
+
+on:
+  workflow_dispatch:
+    inputs:
+      carriers_url:
+        description: '含 libs2a_guest_*.so 的 zip 直链（留空=只注入引擎）'
+        required: false
+        default: ''
+      shell_run_id:
+        description: '外壳 run id（留空=最近一次成功的 ohos-shell）'
+        required: false
+        default: ''
+      engine_run_id:
+        description: '引擎 run id（留空=最近一次成功的 ohos-engine）'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ohos-hap-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  combine:
+    name: 合成 HAP（壳 + 引擎 + 载体）
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 定位外壳 HAP
+        id: shell
+        run: |
+          set -euo pipefail
+          RID="${{ inputs.shell_run_id }}"
+          if [ -z "$RID" ]; then
+            RID=$(gh run list -R "$GITHUB_REPOSITORY" --workflow ohos-shell --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          fi
+          [ -n "$RID" ] && [ "$RID" != "null" ] || { echo '找不到成功的 ohos-shell run'; exit 1; }
+          echo "run=$RID" >> "$GITHUB_OUTPUT"
+          gh run download "$RID" -R "$GITHUB_REPOSITORY" --pattern 's2arm-ohos-shell-unsigned-*' -D shell
+          HAP=$(find shell -name '*.hap' | head -1)
+          [ -n "$HAP" ] || { echo '外壳产物里没有 .hap'; exit 1; }
+          echo "hap=$HAP" >> "$GITHUB_OUTPUT"
+
+      - name: 定位引擎
+        id: engine
+        if: ${{ inputs.carriers_url != '' || true }}
+        run: |
+          set -euo pipefail
+          RID="${{ inputs.engine_run_id }}"
+          if [ -z "$RID" ]; then
+            RID=$(gh run list -R "$GITHUB_REPOSITORY" --workflow ohos-engine --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          fi
+          [ -n "$RID" ] && [ "$RID" != "null" ] || { echo '找不到成功的 ohos-engine run'; exit 1; }
+          echo "run=$RID" >> "$GITHUB_OUTPUT"
+          gh run download "$RID" -R "$GITHUB_REPOSITORY" --pattern 's2arm-ohos-engine-*' -D engine
+          SO=$(find engine -name 'libS2AEngine.stripped.so' | head -1)
+          [ -n "$SO" ] || SO=$(find engine -name 'libS2AEngine.so' | head -1)
+          [ -n "$SO" ] || { echo '引擎产物里没有 libS2AEngine*.so'; exit 1; }
+          cp "$SO" libS2AEngine.so
+          ls -l libS2AEngine.so
+
+      - name: 取载体（可选）
+        if: ${{ inputs.carriers_url != '' }}
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 -o carriers.zip "${{ inputs.carriers_url }}"
+          mkdir -p carriers && unzip -oq carriers.zip -d carriers
+          find carriers -name 'libs2a_guest_*.so' | sort
+
+      - name: 注入
+        run: |
+          set -euo pipefail
+          LIBS=(libS2AEngine.so)
+          while IFS= read -r f; do LIBS+=("$f"); done < <(find carriers -name 'libs2a_guest_*.so' 2>/dev/null | sort)
+          echo "注入 ${#LIBS[@]} 个库：${LIBS[*]}"
+          python3 pack/targets/ohos/inject_libs.py \
+            --hap "${{ steps.shell.outputs.hap }}" \
+            --out s2arm-final.hap \
+            "${LIBS[@]}"
+          ls -l s2arm-final.hap
+          sha256sum s2arm-final.hap
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: s2arm-final-hap-${{ github.run_number }}
+          path: s2arm-final.hap
+          if-no-files-found: error
