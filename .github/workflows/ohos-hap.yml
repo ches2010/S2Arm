@@ -9,6 +9,11 @@ name: ohos-hap
 #     按上游口径不提交进仓库。
 
 on:
+  # 推送载体即自动出包：git push 完等几分钟就能下 HAP
+  push:
+    paths:
+      - 'pack/targets/ohos/carriers/**'
+      - '.github/workflows/ohos-hap.yml'
   workflow_dispatch:
     inputs:
       carriers_url:
