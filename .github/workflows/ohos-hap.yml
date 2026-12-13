@@ -108,13 +108,23 @@ jobs:
           ls -l libS2AEngine.so
           echo "so=libS2AEngine.so" >> "$GITHUB_OUTPUT"
 
-      - name: 取载体（可选）
-        if: ${{ inputs.carriers_url != '' }}
+      - name: 取载体（仓库内 carriers/ 或 release 链接）
         run: |
           set -euo pipefail
-          curl -fL --retry 3 -o carriers.zip "${{ inputs.carriers_url }}"
-          mkdir -p carriers && unzip -oq carriers.zip -d carriers
-          find carriers -name 'libs2a_guest_*.so' | sort
+          mkdir -p carriers
+          if [ "${{ inputs.carriers_url }}" != "" ]; then
+            curl -fL --retry 3 -o carriers.zip "${{ inputs.carriers_url }}"
+            unzip -oq carriers.zip -d carriers
+          fi
+          # 仓库内提交的载体：pack/targets/ohos/carriers/ 或 根目录 carriers/
+          for d in pack/targets/ohos/carriers carriers; do
+            if [ -d "$d" ]; then
+              find "$d" -name 'libs2a_guest_*.so' -exec cp -n {} carriers/ \;
+            fi
+          done
+          N=$(find carriers -name 'libs2a_guest_*.so' | wc -l)
+          [ "$N" -gt 0 ] || { echo '没有载体：把 libs2a_guest_*.so 提交到 pack/targets/ohos/carriers/ 或填 carriers_url'; exit 1; }
+          find carriers -name 'libs2a_guest_*.so' | sort | xargs -r ls -l
 
       - name: 注入并出 HAP
         run: |
