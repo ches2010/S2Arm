@@ -148,3 +148,18 @@ jobs:
           name: s2arm-final-hap-${{ env.SHORT_SHA }}
           path: s2arm-final.hap
           if-no-files-found: error
+
+      - name: 发布 release（未签名 HAP）
+        run: |
+          set -euo pipefail
+          TAG="hap-${SHORT_SHA}"
+          NOTE="未签名 HAP｜ohos-hap #${GITHUB_RUN_NUMBER}｜外壳 ${SHORT_SHA}（含游戏删除）＋引擎＋载体，libs/arm64-v8a 下 6 个 native 库。下载后自签再安装：hap-sign-tool sign-app -mode localSign -signAlg SHA256withECDSA -profileSigned 1 -signCode 1 -compatibleVersion 260000026"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" s2arm-final.hap -R "$GITHUB_REPOSITORY" --clobber
+            echo "已更新既有 release $TAG"
+          else
+            gh release create "$TAG" s2arm-final.hap -R "$GITHUB_REPOSITORY" \
+              --title "S2Arm OHOS ${SHORT_SHA} (unsigned)" --notes "$NOTE"
+            echo "已新建 release $TAG"
+          fi
+          echo "- 下载：https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/s2arm-final.hap" >> "$GITHUB_STEP_SUMMARY"
