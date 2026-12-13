@@ -742,6 +742,42 @@ struct Index {
   }
   private cover(game: Game): string { return 'file://' + this.files + '/games/' + game.key + '/game/icon.jpg'; }
   private hasCover(game: Game): boolean { return fs.accessSync(this.files + '/games/' + game.key + '/game/icon.jpg'); }
+  // 游戏管理：一局的目录 = files/games/<key>；删除即释放全部包体 + 解开的模块。
+  private gameDir(key: string): string { return this.files + '/games/' + key; }
+  private dirBytes(path: string): number {
+    let total: number = 0;
+    let names: string[] = [];
+    try { names = fs.listFileSync(path, { recursion: false, listNum: 4096 }); } catch (error) { return 0; }
+    for (const name of names) {
+      const p = path + '/' + name;
+      try {
+        const st = fs.statSync(p);
+        if (st.isDirectory()) { total += this.dirBytes(p); } else { total += st.size; }
+      } catch (error) { }
+    }
+    return total;
+  }
+  private removeTree(path: string): void {
+    let names: string[] = [];
+    try { names = fs.listFileSync(path, { recursion: false, listNum: 4096 }); } catch (error) { names = []; }
+    for (const name of names) {
+      const p = path + '/' + name;
+      try {
+        if (fs.statSync(p).isDirectory()) { this.removeTree(p); } else { fs.unlinkSync(p); }
+      } catch (error) { }
+    }
+    try { fs.rmdirSync(path); } catch (error) { }
+  }
+  // 删除后不需要额外记账：loadGames() 是按 files/games/* 现场扫盘的，
+  // 目录没了这一局就消失；收藏按 titleId 存在 store 里，留着也无害。
+  private deleteGame(key: string): string {
+    const dir = this.gameDir(key);
+    const bytes = this.dirBytes(dir);
+    this.removeTree(dir);
+    const left = fs.accessSync(dir);
+    if (left) return '';
+    return (bytes / (1024 * 1024)).toFixed(0) + ' MB';
+  }
   @Builder pill(label: ResourceStr, id: string, action: () => void) {
     Text(label).id(id).fontSize(12).fontColor('#D9DCE2').height(44).padding({ left: 14, right: 14 }).borderRadius(15)
       .backgroundColor('#14FFFFFF').border({ width: 1, color: '#1FFFFFFF' }).onClick(action)
@@ -863,6 +899,26 @@ struct Index {
       }.width('100%')
       Button($r('app.string.touch_layout')).height(44).width('100%').backgroundColor('#14FFFFFF').fontColor(INK)
         .onClick(() => { this.editControlsOnOpen = true; this.controls = true; this.showGameMenu(false); })
+      Button('删除游戏').height(44).width('100%').backgroundColor('#1AFF7A6B').fontColor('#FFB4A8')
+        .onClick(() => {
+          const game = this.games[this.selected];
+          if (!game) return;
+          const mb = (this.dirBytes(this.gameDir(game.key)) / (1024 * 1024)).toFixed(0);
+          AlertDialog.show({
+            title: '删除 ' + game.title,
+            message: '释放约 ' + mb + ' MB。游戏包、解开的模块、包内存档一起删除，不可恢复。',
+            primaryButton: { value: '取消', action: () => { } },
+            secondaryButton: {
+              value: '删除', fontColor: '#FF7A6B',
+              action: () => {
+                const freed = this.deleteGame(game.key);
+                this.showGameMenu(false);
+                this.loadGames();
+                this.message = freed.length > 0 ? ('已删除 ' + game.title + '，释放 ' + freed) : '删除失败：目录仍存在';
+              }
+            }
+          });
+        })
       Text($r('app.string.exit_to_library')).id('s2arm-return-library').width('100%').height(36).textAlign(TextAlign.Center).fontSize(12)
         .fontColor('#FFB4A8').borderRadius(18).backgroundColor('#1AFF7A6B')
         .onClick(() => { this.exitConfirm = true; this.syncInputGate(); })
