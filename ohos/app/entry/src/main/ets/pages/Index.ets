@@ -799,6 +799,24 @@ struct Index {
       onDisplay: () => this.displaySettingsVisible = true,
       onControls: () => this.editPreview = true,
       onDiagnostics: () => this.diagnosticsVisible = true,
+      onDelete: (key: string) => {
+        const game = this.games.find((g: Game) => g.key === key);
+        if (!game) return;
+        const mb = (this.dirBytes(this.gameDir(key)) / (1024 * 1024)).toFixed(0);
+        AlertDialog.show({
+          title: '删除 ' + game.title,
+          message: '释放约 ' + mb + ' MB。游戏包、解开的模块、包内存档一起删除，不可恢复。',
+          primaryButton: { value: '取消', action: () => { } },
+          secondaryButton: {
+            value: '删除', fontColor: '#FF7A6B',
+            action: () => {
+              const freed = this.deleteGame(key);
+              this.loadGames();
+              this.message = freed.length > 0 ? ('已删除 ' + game.title + '，释放 ' + freed) : '删除失败：目录仍存在';
+            }
+          }
+        });
+      },
       onFavorite: () => this.toggleFavorite() })
   }
   @Builder importDialog() {
